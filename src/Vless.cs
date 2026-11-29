@@ -388,6 +388,20 @@ namespace MiniVpn
         /// Имя адаптера туннеля; меняется, если адаптер с этим именем остался от прошлого запуска.
         public static string TunName = "AngardTun";
 
+        /// Программы, которые идут мимо туннеля напрямую (регулярные выражения по полному пути к exe).
+        public static string[] BypassPaths = new string[0];
+        /// Яндекс Браузер: %LOCALAPPDATA%\Yandex\YandexBrowser\Application\browser.exe и его служебные процессы.
+        public const string YandexBrowserPath = @"(?i)\\Yandex\\YandexBrowser\\";
+
+        static string BypassRule()
+        {
+            string[] paths = BypassPaths;
+            if (paths == null || paths.Length == 0) return "";
+            StringBuilder sb = new StringBuilder(",{\"process_path_regex\":[");
+            for (int i = 0; i < paths.Length; i++) sb.Append(i > 0 ? "," : "").Append(J(paths[i]));
+            return sb.Append("],\"outbound\":\"direct\"}").ToString();
+        }
+
         /// Конфигурация sing-box. Серверы идут тегами s0, s1, …; над ними группа «auto», которая сама выбирает
         /// самый быстрый по URL-тесту. tun == true — весь трафик компьютера идёт в туннель (нужны права
         /// администратора); false — локальный прокси на proxyPort, для проверок без прав.
@@ -418,7 +432,9 @@ namespace MiniVpn
                 // Группа уже упорядочена по скорости (с поправкой на пинг): большой допуск держит этот порядок,
                 // и автовыбор уходит на сервер ниже в списке, только если у верхнего пинг хуже на четверть секунды или он упал.
                 "    {\"type\":\"direct\",\"tag\":\"direct\"}\n  ],\n" +
-                "  \"route\": {" + (defaultInterface != null ? "\"default_interface\":" + J(defaultInterface) + "," : "") + "\"auto_detect_interface\":true,\"default_domain_resolver\":\"local\",\"final\":\"auto\",\"rules\":[{\"action\":\"sniff\"},{\"protocol\":\"dns\",\"action\":\"hijack-dns\"},{\"ip_is_private\":true,\"outbound\":\"direct\"}" +
+                "  \"route\": {" + (defaultInterface != null ? "\"default_interface\":" + J(defaultInterface) + "," : "") + "\"auto_detect_interface\":true,\"default_domain_resolver\":\"local\",\"final\":\"auto\",\"rules\":[{\"action\":\"sniff\"},{\"protocol\":\"dns\",\"action\":\"hijack-dns\"}" +
+                // Программы-исключения — раньше запрета QUIC: им он не нужен, они идут напрямую.
+                (tun ? BypassRule() : "") + ",{\"ip_is_private\":true,\"outbound\":\"direct\"}" +
                 // QUIC (UDP 443) внутри TCP-туннеля работает плохо: браузеры и YouTube без него сразу идут по TCP.
                 (tun ? ",{\"network\":\"udp\",\"port\":443,\"action\":\"reject\"}" : "") + "]},\n" +
                 "  \"experimental\": {\"clash_api\":{\"external_controller\":\"127.0.0.1:" + clashPort.ToString(CultureInfo.InvariantCulture) + "\"}}\n" +
@@ -526,18 +542,58 @@ namespace MiniVpn
         /// При неудаче загрузки возвращает сохранённую копию. note — краткий итог для журнала.
         /// Готовые списки бесплатных серверов, которые их авторы сами регулярно проверяют (адреса raw.githubusercontent.com).
         /// Отобраны замером скорости из Минска (build\live\bench.txt). Страна — по флагу в названии сервера.
+        /// Только шесть лучших по замеру 29.11.2026 (build\bench2-result.txt, из 120 проверенных): годных / быстрых от 10 Мбит/с.
         public static readonly string[] FlatSources = {
-            "https://raw.githubusercontent.com/igareck/vpn-configs-for-russia/main/BLACK_VLESS_RUS.txt",
-            "https://raw.githubusercontent.com/roosterkid/openproxylist/main/V2RAY_RAW.txt",
-            "https://raw.githubusercontent.com/4n0nymou3/multi-proxy-config-fetcher/main/configs/proxy_configs.txt",
-            "https://raw.githubusercontent.com/mahdibland/V2RayAggregator/master/Eternity.txt",
-            "https://raw.githubusercontent.com/Danialsamadi/v2go/main/AllConfigsSub.txt",
-            "https://raw.githubusercontent.com/zieng2/wl/main/vless_universal.txt",
-            "https://raw.githubusercontent.com/sakha1370/OpenRay/main/output/all_valid_proxies.txt",
+            "https://raw.githubusercontent.com/4n0nymou3/multi-proxy-config-fetcher/main/configs/proxy_configs.txt",   // 89 / 47
+            "https://raw.githubusercontent.com/roosterkid/openproxylist/main/V2RAY_RAW.txt",                          // 62 / 39 (из 83)
+            "https://raw.githubusercontent.com/mahdibland/V2RayAggregator/master/Eternity.txt",                       // 68 / 35
+            "https://raw.githubusercontent.com/NiREvil/vless/main/sub/SSTime",                                        // 79 / 33
+            "https://raw.githubusercontent.com/igareck/vpn-configs-for-russia/main/BLACK_VLESS_RUS.txt",               // 54 / 27
+            "https://raw.githubusercontent.com/barry-far/V2ray-Config/main/All_Configs_Sub.txt",                      // 31 / 18
         };
-        // Выбор источников — по замеру из Минска (build\live\bench.txt): годных по скорости из проверенных.
-        // Убраны igareck BLACK_SS+All (0 годных) и BLACK_VLESS_RUS_mobile (2 из 41).
-        const int PerSourceMax = 700;      // больше из одного списка не берётся: огромные сборники забили бы весь замер
+        // Убраны как слабые: Au1rxx (6 быстрых из 120 при 1750 строках), v2go, OpenRay, zieng2, mehrtat, kort0881, Shatak, MatinGhanbari.
+        /// Au1rxx (списки по странам) больше не используется: много строк, мало рабочих.
+        public const bool UseAu1rxx = false;
+        const int PerSourceMax = 120;      // из одного списка — только начало: дальше в сборниках в основном мёртвые
+        public const int MaxPool = 400;    // всего общедоступных серверов в пуле (поровну из источников)
+
+        /// По одному из каждого списка по кругу, без повторов, пока не наберётся max.
+        public static List<string> RoundRobin(List<List<string>> groups, int max)
+        {
+            List<string> res = new List<string>();
+            HashSet<string> seen = new HashSet<string>();
+            int[] pos = new int[groups.Count];
+            bool any = true;
+            while (any && res.Count < max)
+            {
+                any = false;
+                for (int g = 0; g < groups.Count && res.Count < max; g++)
+                {
+                    while (pos[g] < groups[g].Count)
+                    {
+                        string l = groups[g][pos[g]++];
+                        if (seen.Add(l)) { res.Add(l); any = true; break; }
+                    }
+                    if (pos[g] < groups[g].Count) any = true;
+                }
+            }
+            return res;
+        }
+
+        /// Строки «CC|ссылка» вперемешку по странам: из начала списка Au1rxx иначе шли бы серверы одной страны.
+        public static List<string> RoundRobinByCountry(List<string> lines)
+        {
+            Dictionary<string, List<string>> by = new Dictionary<string, List<string>>();
+            List<List<string>> order = new List<List<string>>();
+            foreach (string l in lines)
+            {
+                string cc = l.Length > 2 ? l.Substring(0, 2) : "??";
+                List<string> g;
+                if (!by.TryGetValue(cc, out g)) { g = new List<string>(); by[cc] = g; order.Add(g); }
+                g.Add(l);
+            }
+            return RoundRobin(order, int.MaxValue);
+        }
 
         /// Тот же файл по нескольким адресам: GitHub напрямую, CDN jsDelivr и его зеркало на Cloudflare.
         public static List<string> Mirrors(string raw)
@@ -556,6 +612,100 @@ namespace MiniVpn
                 }
             }
             return res;
+        }
+
+        /// Память о проверенных серверах (good-vless2.txt). Бесплатные списки каждый час меняются, а хороший сервер
+        /// мог из них выпасть, хотя ещё работает. Каждая удачная проверка добавляет серверу очко стабильности,
+        /// первый же провал убирает его из памяти. Самые стабильные проверяются первыми и выбираются охотнее.
+        public static class GoodMemory
+        {
+            public const int KeepDays = 5, MaxEntries = 60;
+            public const double MinMbps = 8;      // медленнее — не запоминается
+            public const int MaxPing = 200;       // пинг через сервер больше — не запоминается
+            static readonly object sync = new object();
+            public static string FilePath = null;  // null — в папке данных приложения (тесты подставляют свой файл)
+            static string FileName { get { return FilePath ?? Path.Combine(Paths.DataDir, "good-vless2.txt"); } }
+
+            /// Запись: «yyyyMMddHHmm|Мбит/с|мс|очки|CC|ссылка».
+            static List<string[]> Read()
+            {
+                List<string[]> res = new List<string[]>();
+                try
+                {
+                    if (!File.Exists(FileName)) return res;
+                    foreach (string l in File.ReadAllLines(FileName, Encoding.UTF8))
+                    {
+                        string[] p = l.Split(new char[] { '|' }, 5);
+                        DateTime at;
+                        int hits;
+                        if (p.Length == 5 && DateTime.TryParseExact(p[0], "yyyyMMddHHmm", CultureInfo.InvariantCulture, DateTimeStyles.None, out at)
+                            && (DateTime.Now - at).TotalDays <= KeepDays && int.TryParse(p[3], out hits) && p[4].Length > 3 && p[4][2] == '|')
+                            res.Add(p);
+                    }
+                }
+                catch (IOException) { }
+                catch (UnauthorizedAccessException) { }
+                return res;
+            }
+
+            static int Hits(string[] p) { int h; int.TryParse(p[3], out h); return h; }
+
+            /// Строка «CC|ссылка» → очки стабильности; порядок — самые стабильные первыми.
+            public static List<KeyValuePair<string, int>> Entries()
+            {
+                lock (sync)
+                {
+                    List<KeyValuePair<string, int>> res = new List<KeyValuePair<string, int>>();
+                    foreach (string[] p in Read()) res.Add(new KeyValuePair<string, int>(p[4], Hits(p)));
+                    res.Sort(delegate(KeyValuePair<string, int> x, KeyValuePair<string, int> y) { return y.Value.CompareTo(x.Value); });
+                    return res;
+                }
+            }
+
+            public static List<string> Lines()
+            {
+                List<string> res = new List<string>();
+                foreach (KeyValuePair<string, int> e in Entries()) res.Add(e.Key);
+                return res;
+            }
+
+            /// По итогам проверки: быстрый и с низким пингом — +1 очко, не работает или стал медленным — из памяти вон.
+            public static void Remember(List<VpnServer> tested)
+            {
+                lock (sync)
+                {
+                    Dictionary<string, string[]> byLine = new Dictionary<string, string[]>();
+                    foreach (string[] p in Read()) byLine[p[4]] = p;
+                    foreach (VpnServer s in tested)
+                    {
+                        if (s.Line == null || !s.TestedFresh) continue;
+                        double mbps = s.Speed / 1e6;
+                        string[] was;
+                        if (!s.TestedBad && mbps >= MinMbps && s.TestMs > 0 && s.TestMs <= MaxPing)
+                        {
+                            int hits = byLine.TryGetValue(s.Line, out was) ? Hits(was) + 1 : 1;
+                            s.Hits = hits;
+                            byLine[s.Line] = new string[] { DateTime.Now.ToString("yyyyMMddHHmm", CultureInfo.InvariantCulture),
+                                mbps.ToString("0", CultureInfo.InvariantCulture), s.TestMs.ToString(CultureInfo.InvariantCulture),
+                                hits.ToString(CultureInfo.InvariantCulture), s.Line };
+                        }
+                        else if (s.TestedBad || s.Speed > 0)
+                        {
+                            // Упал или стал медленным: стабильным его больше не считаем.
+                            byLine.Remove(s.Line);
+                            s.Hits = 0;
+                        }
+                    }
+                    List<string[]> all = new List<string[]>(byLine.Values);
+                    all.Sort(delegate(string[] a, string[] b) { int c = Hits(b).CompareTo(Hits(a)); return c != 0 ? c : string.CompareOrdinal(b[0], a[0]); });
+                    if (all.Count > MaxEntries) all.RemoveRange(MaxEntries, all.Count - MaxEntries);
+                    List<string> outLines = new List<string>();
+                    foreach (string[] p in all) outLines.Add(string.Join("|", p));
+                    try { File.WriteAllLines(FileName, outLines.ToArray(), new UTF8Encoding(false)); }
+                    catch (IOException) { }
+                    catch (UnauthorizedAccessException) { }
+                }
+            }
         }
 
         /// Строки готового списка → "CC|ссылка" (CC — по флагу в имени, иначе "??"); комментарии и чужие протоколы отбрасываются.
@@ -582,22 +732,28 @@ namespace MiniVpn
             bindIp = null;
             foreach (string o in Tunnels.Active()) if (!o.StartsWith("AngardTun", StringComparison.Ordinal)) { bindIp = Tunnels.PhysicalIp(); break; }
             System.Diagnostics.Stopwatch lw = System.Diagnostics.Stopwatch.StartNew();
-            List<string> countries;
-            try { countries = ParseFreeCountries(Fetch(FreeIndex, 6000)); }
-            catch (Exception) { countries = new List<string>(); }
-            if (countries.Count == 0) countries = new List<string>(FreeFallback);
-            if (Trace != null) Trace("Списки VLESS: перечень стран за " + lw.ElapsedMilliseconds / 1000 + " с");
-
-            Func<string, bool> reach = delegate(string b) { try { Fetch(b + "NL.txt", 6000); return true; } catch (Exception) { return false; } };
-            string baseUrl = ChooseBase(FreeBases, reach);
-            if (baseUrl == null && bindIp != null) { bindIp = null; baseUrl = ChooseBase(FreeBases, reach); }
-            if (baseUrl == null)
+            List<string> countries = new List<string>();
+            string baseUrl = null;
+#pragma warning disable 0162
+            if (UseAu1rxx)
             {
-                // Не открылся ни один адрес: возможно, мешает другой VPN — пробуем напрямую через сетевую карту.
-                bindIp = Tunnels.PhysicalIp();
-                if (bindIp != null) baseUrl = ChooseBase(FreeBases, reach);
-                if (baseUrl == null) bindIp = null;
+                try { countries = ParseFreeCountries(Fetch(FreeIndex, 6000)); }
+                catch (Exception) { countries = new List<string>(); }
+                if (countries.Count == 0) countries = new List<string>(FreeFallback);
+                if (Trace != null) Trace("Списки VLESS: перечень стран за " + lw.ElapsedMilliseconds / 1000 + " с");
+
+                Func<string, bool> reach = delegate(string b) { try { Fetch(b + "NL.txt", 6000); return true; } catch (Exception) { return false; } };
+                baseUrl = ChooseBase(FreeBases, reach);
+                if (baseUrl == null && bindIp != null) { bindIp = null; baseUrl = ChooseBase(FreeBases, reach); }
+                if (baseUrl == null)
+                {
+                    // Не открылся ни один адрес: возможно, мешает другой VPN — пробуем напрямую через сетевую карту.
+                    bindIp = Tunnels.PhysicalIp();
+                    if (bindIp != null) baseUrl = ChooseBase(FreeBases, reach);
+                    if (baseUrl == null) bindIp = null;
+                }
             }
+#pragma warning restore 0162
             if (Trace != null) Trace("Списки VLESS: выбран адрес " + (baseUrl ?? "нет") + " за " + lw.ElapsedMilliseconds / 1000 + " с");
             // Общий предел на все загрузки: при «тормозящем» адресе ожидания потоков складывались в десятки минут,
             // и приложение висело на загрузке списка. Что не успело за это время — пропускается.
@@ -664,22 +820,28 @@ namespace MiniVpn
             }
             foreach (System.Threading.Thread th in threads) th.Join(Math.Max(0, (int)(deadline - DateTime.Now).TotalMilliseconds + 3000));
 
-            List<string> cache = new List<string>();
+            List<List<string>> groups = new List<List<string>>();
+            List<string> au = new List<string>();
             lock (bodies)
                 foreach (KeyValuePair<string, string> p in bodies)
                     foreach (string line in SplitSubscription(p.Value))
-                        if (IsLink(line)) cache.Add(p.Key + "|" + line);
-            int fromAu = cache.Count;
+                        if (IsLink(line)) au.Add(p.Key + "|" + line);
+            int fromAu = au.Count;
+            groups.Add(RoundRobinByCountry(au));
             StringBuilder perSource = new StringBuilder();
             lock (flat)
                 for (int i = 0; i < FlatSources.Length; i++)
                 {
                     string body;
                     List<string> got = flat.TryGetValue(i, out body) ? FlatLines(body, PerSourceMax) : new List<string>();
-                    cache.AddRange(got);
+                    groups.Add(got);
                     string name = FlatSources[i].Substring(FlatSources[i].LastIndexOf('/') + 1);
                     perSource.Append(", " + name + " " + (flat.ContainsKey(i) ? got.Count.ToString() : "нет связи"));
                 }
+            // Списков стало много, вместе — под две тысячи серверов. Столько разом не замерить: одновременные
+            // соединения забивают сеть, и почти все серверы выглядят мёртвыми. Берётся ограниченный пул,
+            // поровну из каждого источника (по очереди), чтобы ни один большой список не вытеснил остальные.
+            List<string> cache = RoundRobin(groups, MaxPool);
             bool fromCache = cache.Count == 0;
             LastFreeOk = !fromCache;
             try
@@ -689,7 +851,13 @@ namespace MiniVpn
             }
             catch (IOException) { }
 
-            List<VpnServer> res = FreeServers(cache);
+            // Запомненные быстрые серверы — первыми: при совпадении остаются они, с пометкой KnownGood.
+            List<string> mem = new List<string>();
+            Dictionary<string, int> known = new Dictionary<string, int>();
+            foreach (KeyValuePair<string, int> e in GoodMemory.Entries()) { mem.Add(e.Key); known[e.Key] = e.Value; }
+            List<string> pool = new List<string>(mem);
+            pool.AddRange(cache);
+            List<VpnServer> res = FreeServers(pool, known);
             if (Trace != null) Trace("Списки VLESS: скачано за " + lw.ElapsedMilliseconds / 1000 + " с, строк " + cache.Count);
             // Имена серверов → адреса, в несколько потоков (серверов сотни).
             int idx = 0;
@@ -715,7 +883,7 @@ namespace MiniVpn
             GeoFill(res);
             IPAddress usedBind = bindIp;
             bindIp = null;
-            note = (usedBind != null ? "мимо чужого VPN через " + usedBind + ", " : "") + "стран " + countries.Count + ", Au1rxx " + fromAu + perSource + "; всего серверов " + res.Count + (fromCache ? " (сохранённая копия: источник недоступен)" : " (с " + (baseUrl ?? "").Substring(0, Math.Min(28, (baseUrl ?? "").Length)) + ")");
+            note = (usedBind != null ? "мимо чужого VPN через " + usedBind + ", " : "") + "стран " + countries.Count + ", Au1rxx " + fromAu + perSource + ", запомненных быстрых " + mem.Count + "; всего серверов " + res.Count + (fromCache ? " (сохранённая копия: источник недоступен)" : " (с " + (baseUrl ?? "").Substring(0, Math.Min(28, (baseUrl ?? "").Length)) + ")");
             return res;
         }
 
@@ -773,6 +941,12 @@ namespace MiniVpn
         /// Строки "CC|vless://…" → серверы. Повторы одного и того же сервера в разных файлах отбрасываются.
         public static List<VpnServer> FreeServers(List<string> lines)
         {
+            return FreeServers(lines, null);
+        }
+
+        /// known — строки серверов, быстрых в прошлых проверках (помечаются KnownGood).
+        public static List<VpnServer> FreeServers(List<string> lines, Dictionary<string, int> known)
+        {
             List<VpnServer> res = new List<VpnServer>();
             HashSet<string> seen = new HashSet<string>();
             foreach (string line in lines)
@@ -784,6 +958,10 @@ namespace MiniVpn
                 VpnServer s = new VpnServer();
                 s.Vless = l;
                 s.Source = l.Label;
+                s.Line = line;
+                int hits = 0;
+                s.KnownGood = known != null && known.TryGetValue(line, out hits);
+                if (s.KnownGood) s.Hits = hits;
                 s.CountryShort = line.Substring(0, 2).ToUpperInvariant();
                 s.CountryLong = s.CountryShort;
                 s.HostName = "free-" + s.CountryShort + "-" + res.Count;

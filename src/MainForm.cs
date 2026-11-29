@@ -13,7 +13,7 @@ namespace MiniVpn
 {
     class MainForm : Form
     {
-        public const string Version = "2.5";
+        public const string Version = "2.6";
         public static readonly int ShowMessage = RegisterWindowMessage("AngardVPN_ShowWindow");
         /// «AngardVPN.exe --quit»: запущенный экземпляр отключается (мягко, с уборкой адаптера и правил) и закрывается.
         public static readonly int QuitMessage = RegisterWindowMessage("AngardVPN_Quit");
@@ -1036,7 +1036,7 @@ namespace MiniVpn
         // ---------- VLESS через sing-box ----------
 
         const int VlessGroup = 8;           // сколько самых быстрых по проверке серверов отдаётся sing-box на автовыбор
-        const int TestOnConnect = 96;       // сколько непроверенных серверов проверяется перед подключением
+        const int TestOnConnect = 64;       // сколько непроверенных серверов проверяется перед подключением
         const int TestInBackground = 200;   // и в фоне после загрузки списка
         volatile bool testing;              // идёт фоновая проверка скорости VLESS
 
@@ -1055,7 +1055,7 @@ namespace MiniVpn
                 string note;
                 try
                 {
-                    VlessTester.Run(singExe, vl, others.Count > 0 ? Tunnels.PhysicalInterface() : null, 150000, 12,
+                    VlessTester.Run(singExe, vl, others.Count > 0 ? Tunnels.PhysicalInterface() : null, 150000, 20,
                         delegate { return state == VState.Off; },     // при подключении фоновая проверка уступает место
                         delegate(int d, int t) { if (d % 10 == 0 || d == t) Ui(delegate { if (snapshot == servers && !loading) lblSection.Text = "ПРОВЕРКА СКОРОСТИ VLESS: " + d + " ИЗ " + t; }); },
                         out note);
@@ -1099,6 +1099,8 @@ namespace MiniVpn
             int num = Interlocked.Increment(ref attemptNo);
             List<VpnServer> use = new List<VpnServer>(pool.Count > VlessGroup ? pool.GetRange(0, VlessGroup) : pool);
             int clash = OpenVpnEngine.FreePort();
+            Vless.BypassPaths = settings.BypassYandex ? new string[] { Vless.YandexBrowserPath } : new string[0];
+            if (settings.BypassYandex) Journal.Add("VLESS: Яндекс Браузер идёт мимо VPN, напрямую");
             // Сервер, которого ядро не примет, убирается заранее: иначе не запустилась бы вся группа.
             for (int r = 0; r < 10 && use.Count > 1; r++)
             {
@@ -1287,10 +1289,15 @@ namespace MiniVpn
                 int goodNow = VlessTester.Good(vl).FindAll(delegate(VpnServer s) { return selected == null || s.CountryShort == selected.CountryShort; }).Count;
                 if (untested.Count > 0 && goodNow < 3 &&!KillSwitch.IsBlocking() && gen == my)
                 {
-                    untested = ServerPicker.Diverse(untested, TestOnConnect, selected == null ? 12 : int.MaxValue);
+                    // Быстрые в прошлых проверках — в замер всегда и первыми, остальные места — разнообразию стран.
+                    List<VpnServer> known = untested.FindAll(delegate(VpnServer s) { return s.KnownGood; });
+                    if (known.Count > TestOnConnect / 2) known.RemoveRange(TestOnConnect / 2, known.Count - TestOnConnect / 2);
+                    List<VpnServer> rest = ServerPicker.Diverse(untested.FindAll(delegate(VpnServer s) { return !known.Contains(s); }), TestOnConnect - known.Count, selected == null ? 12 : int.MaxValue);
+                    untested = known;
+                    untested.AddRange(rest);
                     Progress(my, "Проверяю скорость серверов", "0 из " + untested.Count);
                     string note;
-                    VlessTester.Run(singExe, untested, others.Count > 0 ? Tunnels.PhysicalInterface() : null, 40000, 4,
+                    VlessTester.Run(singExe, untested, others.Count > 0 ? Tunnels.PhysicalInterface() : null, 40000, 6,
                         delegate { return gen == my; },
                         delegate(int d, int t) { Progress(my, "Проверяю скорость серверов", "Проверено " + d + " из " + t); }, out note);
                     Journal.Add("Проверка скорости VLESS перед подключением: " + note);

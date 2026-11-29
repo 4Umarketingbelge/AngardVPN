@@ -101,7 +101,7 @@ namespace MiniVpn
     /// Окно настроек.
     class SettingsForm : DarkDialog
     {
-        public SettingsForm(Settings s, Action killSwitchChanged, Action report, Action subscriptionChanged, Action onTopChanged) : base("Настройки", 340, 528)
+        public SettingsForm(Settings s, Action killSwitchChanged, Action report, Action subscriptionChanged, Action onTopChanged) : base("Настройки", 340, 580)
         {
             int y = 52;
             Toggle kill = Row("Блокировать интернет при обрыве", "При обрыве трафик не идёт напрямую", ref y, s.KillSwitch);
@@ -126,6 +126,9 @@ namespace MiniVpn
 
             Toggle top = Row("Поверх всех окон", "Пока VPN подключён, окно не прячется за другими", ref y, s.OnTop);
             top.Changed += delegate { s.OnTop = top.On; s.Save(); onTopChanged(); };
+
+            Toggle yandex = Row("Яндекс Браузер — без VPN", "Работает напрямую; со следующего подключения", ref y, s.BypassYandex);
+            yandex.Changed += delegate { s.BypassYandex = yandex.On; s.Save(); };
 
             Toggle free = Row("Общедоступные серверы VLESS", "Бесплатные, из открытого списка; много европейских", ref y, s.FreeServers);
             free.Changed += delegate { s.FreeServers = free.On; s.Save(); subscriptionChanged(); };

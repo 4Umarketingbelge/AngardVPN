@@ -1,4 +1,4 @@
-using System;
+﻿using System;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.IO;
@@ -236,23 +236,33 @@ namespace MiniVpn
             "https://proof.ovh.net/files/10Mb.dat",
             "https://ash-speed.hetzner.com/100MB.bin",
             "https://speed.cloudflare.com/__down?bytes=10000000" };
-        const int SmallBytes = 1500000, BigBytes = 8000000;
+        // Первый этап — много серверов сразу, линия делится между ними: кусок маленький, только убедиться, что данные идут.
+        // Настоящая скорость — на втором этапе, по двое и куском побольше.
+        const int SmallBytes = 600000, BigBytes = 8000000;
 
+        public const double FirstPassMbps = 0.5;   // первый этап: отсеиваются только те, через кого данные почти не идут
         public const int MaxPingMs = 700;          // пинг через сервер больше — сервер не берётся, если есть другие
 
         /// Итог одного сервера: Speed (бит/с) и TestMs (пинг через сервер, мс); TestedBad — не работает или медленнее порога.
         public static void Apply(VpnServer s, int delayMs, double mbps)
         {
+            Apply(s, delayMs, mbps, MinMbps);
+        }
+
+        /// minMbps — порог годности: на первом этапе он ниже (маленький кусок при общей нагрузке занижает скорость).
+        public static void Apply(VpnServer s, int delayMs, double mbps, double minMbps)
+        {
             s.TestedAt = DateTime.Now;
             s.TestMs = delayMs;
-            s.TestedBad = delayMs <= 0 || mbps < MinMbps;
+            s.TestedBad = delayMs <= 0 || mbps < minMbps;
             s.Speed = delayMs > 0 ? (long)(mbps * 1e6) : 0;
         }
 
         /// Оценка для выбора: скорость, урезанная за большой пинг (пинг 300 мс — вдвое хуже, чем 0).
         public static double Score(VpnServer s)
         {
-            return s.Speed / 1e6 / (1.0 + Math.Max(0, s.TestMs) / 300.0);
+            // Стабильным (быстрым в нескольких прошлых проверках) — надбавка до +75%: лучше ровный сервер, чем случайный рекорд.
+            return s.Speed / 1e6 / (1.0 + Math.Max(0, s.TestMs) / 300.0) * (1.0 + 0.15 * Math.Min(5, s.Hits));
         }
 
         /// Годные по свежей проверке серверы, лучшие раньше. С пингом больше MaxPingMs — в конце.
@@ -357,7 +367,7 @@ namespace MiniVpn
                                 string loc = ExitCountry(new WebProxy("127.0.0.1", ports[i]));
                                 if (loc != null && Array.IndexOf(CensoredExits, loc) >= 0) { ms = -1; Interlocked.Increment(ref exitRejected); }
                             }
-                            Apply(list[i], ms, mbps);
+                            Apply(list[i], ms, mbps, FirstPassMbps);
                             if (!list[i].TestedBad) Interlocked.Increment(ref good);
                             int d = Interlocked.Increment(ref done);
                             if (progress != null) progress(d, list.Count);
@@ -399,6 +409,7 @@ namespace MiniVpn
                 foreach (Thread th in ts) th.Join(60000);
                 good = 0;
                 foreach (VpnServer v in list) if (v.TestedFresh && !v.TestedBad) good++;
+                Vless.GoodMemory.Remember(list);
                 note = "проверено " + done + " из " + list.Count + " за " + (total.ElapsedMilliseconds / 1000) + " с, годных (от " + MinMbps + " Мбит/с) " + good +
                     (exitRejected > 0 ? ", отброшено с выходом в стране с блокировками: " + exitRejected : "") +
                     (bindInterface != null ? ", в обход чужого VPN через «" + bindInterface + "»" : "");

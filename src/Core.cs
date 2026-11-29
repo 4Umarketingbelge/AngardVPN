@@ -57,6 +57,9 @@ namespace MiniVpn
         public int TestMs = -2;
         public bool TestedBad;
         public bool TestedFresh { get { return (DateTime.Now - TestedAt).TotalMinutes < 40; } }
+        public string Line;              // строка общего списка «CC|ссылка», из которой взят сервер
+        public bool KnownGood;           // был быстрым в прошлых проверках (good-vless2.txt): проверяется первым
+        public int Hits;                 // очки стабильности: сколько проверок подряд сервер был быстрым
 
         public string SpeedText
         {
@@ -647,21 +650,34 @@ namespace MiniVpn
                 }
                 return;
             }
+            // Порциями: сотни одновременных соединений забивают роутер и сетевую карту — почти все серверы
+            // выглядели бы мёртвыми, а у остальных задержка выходила бы завышенной.
+            // Чужой VPN завернул бы замер в свой туннель, и задержка вышла бы ложной: тогда меряем напрямую с сетевой карты.
+            // Узнаётся один раз и до начала отсчёта: перебор сетевых адаптеров занимает сотни миллисекунд,
+            // и раньше это время прибавлялось к задержке каждого сервера.
+            IPAddress bind = null;
+            foreach (string o in Tunnels.Active()) if (!o.StartsWith("AngardTun", StringComparison.Ordinal)) { bind = Tunnels.PhysicalIp(); break; }
+            for (int from = 0; from < servers.Count; from += MeasureBatch)
+                MeasureChunk(servers.GetRange(from, Math.Min(MeasureBatch, servers.Count - from)), timeoutMs, bind);
+        }
+
+        public const int MeasureBatch = 200;
+
+        static void MeasureChunk(List<VpnServer> servers, int timeoutMs, IPAddress bind)
+        {
             System.Diagnostics.Stopwatch sw = System.Diagnostics.Stopwatch.StartNew();
             int pending = 0;
             List<System.Net.Sockets.TcpClient> clients = new List<System.Net.Sockets.TcpClient>();
-            // Чужой VPN завернул бы замер в свой туннель, и задержка вышла бы ложной: тогда меряем напрямую с сетевой карты.
-            IPAddress bind = null;
-            foreach (string o in Tunnels.Active()) if (!o.StartsWith("AngardTun", StringComparison.Ordinal)) { bind = Tunnels.PhysicalIp(); break; }
             foreach (VpnServer srv in servers)
             {
                 if (!srv.IsTcp || srv.RemotePort <= 0 || string.IsNullOrEmpty(srv.RemoteIp)) { srv.Latency = -2; continue; }
                 VpnServer s = srv;
                 System.Net.Sockets.TcpClient c = new System.Net.Sockets.TcpClient();
-                if (bind != null) try { c.Client.Bind(new IPEndPoint(bind, 0)); } catch (Exception) { }
+                if (bind != null && s.RemoteIp != "127.0.0.1") try { c.Client.Bind(new IPEndPoint(bind, 0)); } catch (Exception) { }
                 clients.Add(c);
                 System.Threading.Interlocked.Increment(ref pending);
                 s.Latency = -1;
+                long started = sw.ElapsedMilliseconds;     // своя точка отсчёта: создание сокетов в цикле тоже занимает время
                 try
                 {
                     c.BeginConnect(IPAddress.Parse(s.RemoteIp), s.RemotePort, delegate(IAsyncResult ar)
@@ -669,7 +685,7 @@ namespace MiniVpn
                         try
                         {
                             c.EndConnect(ar);
-                            if (sw.ElapsedMilliseconds <= timeoutMs) s.Latency = (int)sw.ElapsedMilliseconds;
+                            if (sw.ElapsedMilliseconds <= timeoutMs) s.Latency = Math.Max(1, (int)(sw.ElapsedMilliseconds - started));
                         }
                         catch (Exception) { }
                         System.Threading.Interlocked.Decrement(ref pending);
@@ -878,6 +894,7 @@ namespace MiniVpn
         public bool FreeServers = true;                 // общедоступные серверы VLESS из открытого репозитория
         public string Subscription = "";              // адрес подписки VLESS или сами ссылки
         public bool OnTop;               // окно поверх всех окон
+        public bool BypassYandex = true; // Яндекс Браузер идёт мимо VPN
         public bool Compact;             // окно свёрнуто в одну строку
 
         public static Settings Load()
@@ -905,6 +922,7 @@ namespace MiniVpn
                     else if (k == "freeservers") s.FreeServers = v == "1";
                     else if (k == "selver") selVer = v;
                     else if (k == "ontop") s.OnTop = v == "1";
+                    else if (k == "bypassyandex") s.BypassYandex = v == "1";
                     else if (k == "compact") s.Compact = v == "1";
                 }
                 // Версия 2.4: выбор по задержке и скорости без привязки к стране. Сохранённая прежними версиями страна
@@ -924,6 +942,7 @@ namespace MiniVpn
                     "selected=" + Selected,
                     "selver=24",
                     "ontop=" + (OnTop ? "1" : "0"),
+                    "bypassyandex=" + (BypassYandex ? "1" : "0"),
                     "compact=" + (Compact ? "1" : "0"),
                     "trayhint=" + (TrayHintShown ? "1" : "0"),
                     "ipmethod=" + IpMethod,

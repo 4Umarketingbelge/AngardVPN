@@ -3,7 +3,7 @@
 **[English](#english) · [Русский](#русский)**
 
 [![Download](https://img.shields.io/badge/Download-Windows%2010%2F11-2ea44f?style=for-the-badge&logo=windows)](../../releases/latest)
-![Version](https://img.shields.io/badge/version-2.5-blue?style=for-the-badge)
+![Version](https://img.shields.io/badge/version-2.6-blue?style=for-the-badge)
 ![Price](https://img.shields.io/badge/price-free-brightgreen?style=for-the-badge)
 
 <p align="center">
@@ -32,6 +32,8 @@ automatically.
   Classic OpenVPN servers from [VPN Gate](https://www.vpngate.net) are supported too.
 - **Whole-system VPN (TUN).** All apps go through the tunnel, not only the browser.
 - **Kill switch.** If the tunnel drops, traffic is blocked so your real IP does not leak.
+- **Remembers stable servers.** Servers that stay fast check after check get priority; a server that fails once is dropped.
+- **Split tunneling for Yandex Browser.** It goes around the VPN directly (can be turned off in Settings).
 - **Compact mode.** Shrink the window to one small bar: power button, country and live speed.
 - **Always on top while connected** (optional), in both the full window and the compact bar.
 - **Live monitor** of ping to Google, YouTube, Instagram, Telegram and a site of your choice.
@@ -43,8 +45,8 @@ automatically.
 
 Get the latest version on the **[Releases page](../../releases/latest)**:
 
-- `AngardVPN-Setup-2.5.exe` — installer (it can also install OpenVPN for VPN Gate servers);
-- `AngardVPN-2.5-portable.zip` — portable version: unpack anywhere and run `AngardVPN.exe`.
+- `AngardVPN-Setup-2.6.exe` — installer (it can also install OpenVPN for VPN Gate servers);
+- `AngardVPN-2.6-portable.zip` — portable version: unpack anywhere and run `AngardVPN.exe`.
 
 Windows asks for administrator rights. They are needed to create the VPN network adapter.
 
@@ -74,7 +76,7 @@ Visual Studio is not needed).
 
 free VPN for Windows, VPN for Windows 10, VPN for Windows 11, one-click VPN, VLESS client for Windows,
 VLESS Reality, sing-box GUI, Hysteria2 client, Shadowsocks client, Trojan client, V2Ray client,
-VPN Gate client, unblock YouTube, unblock Instagram, unblock Telegram, bypass censorship, kill switch,
+VPN Gate client, split tunneling, unblock YouTube, unblock Instagram, unblock Telegram, bypass censorship, kill switch,
 no registration VPN, open-source VPN client.
 
 ---
@@ -100,6 +102,8 @@ no registration VPN, open-source VPN client.
 - **VPN для всей системы (TUN).** Через туннель идут все программы, а не только браузер.
 - **Блокировка при обрыве (kill switch).** Если туннель упал, трафик останавливается и ваш
   настоящий IP не утекает.
+- **Помнит стабильные серверы.** Серверы, которые раз за разом быстрые, выбираются первыми; упавший хоть раз — забывается.
+- **Яндекс Браузер мимо VPN.** Работает напрямую (отключается в настройках).
 - **Режим «строка».** Окно сворачивается в маленькую полоску: кнопка, страна и текущая скорость.
 - **Поверх всех окон, пока VPN подключён.** Включается булавкой, работает и в большом окне, и в строке.
 - **Живой монитор** пинга до Google, YouTube, Instagram, Telegram и вашего сайта.
@@ -111,8 +115,8 @@ no registration VPN, open-source VPN client.
 
 Последняя версия на **[странице релизов](../../releases/latest)**:
 
-- `AngardVPN-Setup-2.5.exe` — установщик (может поставить и OpenVPN для серверов VPN Gate);
-- `AngardVPN-2.5-portable.zip` — переносимая версия: распакуйте куда угодно и запустите `AngardVPN.exe`.
+- `AngardVPN-Setup-2.6.exe` — установщик (может поставить и OpenVPN для серверов VPN Gate);
+- `AngardVPN-2.6-portable.zip` — переносимая версия: распакуйте куда угодно и запустите `AngardVPN.exe`.
 
 Windows попросит права администратора. Они нужны, чтобы создать сетевой адаптер VPN.
 
@@ -143,7 +147,7 @@ Visual Studio не нужна.
 бесплатный VPN для Windows, VPN для Windows 10, VPN для Windows 11, VPN без регистрации, VPN в одну кнопку,
 обход блокировок, VLESS клиент для Windows, VLESS Reality, клиент sing-box, Hysteria2, Shadowsocks, Trojan,
 V2Ray клиент, VPN Gate, открыть YouTube, открыть Instagram, открыть Telegram, VPN для России и Беларуси,
-блокировка при обрыве, VPN с открытым исходным кодом.
+блокировка при обрыве, раздельное туннелирование, VPN с открытым исходным кодом.
 
 ---
 

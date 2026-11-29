@@ -39,6 +39,13 @@ try {
         Start-Sleep 3
         W ("внешний IP через туннель: " + (curl.exe -s -m 15 https://api.ipify.org))
         W ("страна по IP: " + (curl.exe -s -m 15 'http://ip-api.com/line/?fields=country,city,isp'  | Out-String).Replace("`n", ' ').Trim())
+        # Исключение Яндекс Браузера: копия curl по пути вида ...\Yandex\YandexBrowser\... должна идти мимо туннеля.
+        $yd = Join-Path $env:TEMP 'angard-ytest\Yandex\YandexBrowser\Application'
+        New-Item -ItemType Directory -Force $yd | Out-Null
+        Copy-Item (Get-Command curl.exe).Source (Join-Path $yd 'browser.exe') -Force
+        $yip = & (Join-Path $yd 'browser.exe') -s -m 15 https://api.ipify.org
+        $vip = curl.exe -s -m 15 https://api.ipify.org
+        W ("Яндекс Браузер (подставной): IP $yip, остальные программы: IP $vip — " + $(if ($yip -and $vip -and $yip -ne $vip) { 'мимо VPN, как задумано' } else { 'НЕ РАЗДЕЛИЛИСЬ' }))
         foreach ($k in 1..3) {
             $u = 'https://www.gstatic.com/generate_204'
             $t = @(curl.exe -s -o NUL -m 20 -w "%{time_total}\n" $u $u $u $u $u 2>$null | % { [int]([double]::Parse($_, $inv) * 1000) })

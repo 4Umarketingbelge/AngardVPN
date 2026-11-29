@@ -1,4 +1,4 @@
-using System;
+﻿using System;
 using System.Collections.Generic;
 using System.IO;
 using System.Text;
@@ -370,6 +370,90 @@ static class Tests
             Eq(1, SingBox.BadOutbound(sbExe, cf, out why), "Ядро: найден непринятый сервер");
             File.WriteAllText(cf, "{\"outbounds\":[" + okOb + "]}");
             Eq(-1, SingBox.BadOutbound(sbExe, cf, out why), "Ядро: верные настройки приняты");
+
+            // Полные настройки туннеля с исключением Яндекс Браузера: ядро их принимает, правило стоит до запрета QUIC.
+            VpnServer ys = new VpnServer();
+            ys.Vless = Vless.Parse("vless://11111111-2222-3333-4444-555555555555@1.2.3.4:443?security=tls&sni=a.example&type=tcp#t");
+            ys.Ip = "1.2.3.4";
+            Vless.BypassPaths = new string[] { Vless.YandexBrowserPath };
+            string ycfg = Vless.Config(new List<VpnServer> { ys }, 40000, true, 0, null);
+            Vless.BypassPaths = new string[0];
+            File.WriteAllText(cf, ycfg);
+            Eq(-1, SingBox.BadOutbound(sbExe, cf, out why), "Ядро: туннель с исключением Яндекс Браузера принят" + (why == null ? "" : " (" + why + ")"));
+            int yb = ycfg.IndexOf("process_path_regex"), q = ycfg.IndexOf("\"port\":443");
+            Eq(true, yb > 0 && q > yb, "Исключение Яндекс Браузера раньше запрета QUIC");
+            Eq(true, System.Text.RegularExpressions.Regex.IsMatch(@"C:\Users\X\AppData\Local\Yandex\YandexBrowser\Application\browser.exe", Vless.YandexBrowserPath), "Путь Яндекс Браузера совпадает с правилом");
+            Eq(false, System.Text.RegularExpressions.Regex.IsMatch(@"C:\Program Files\Google\Chrome\Application\chrome.exe", Vless.YandexBrowserPath), "Chrome под правило не попадает");
+            Eq(false, Vless.Config(new List<VpnServer> { ys }, 40000, true, 0, null).Contains("process_path_regex"), "Без исключений правила нет");
+
+            // Запомненный быстрый сервер: при повторе в списке остаётся он и помечается.
+            string ml = "DE|vless://11111111-2222-3333-4444-555555555555@5.6.7.8:443?security=tls&sni=b.example&type=tcp#m";
+            Dictionary<string, int> kn = new Dictionary<string, int>(); kn[ml] = 3;
+            List<VpnServer> fm = Vless.FreeServers(new List<string> { ml, ml, "NL|vless://11111111-2222-3333-4444-555555555555@5.6.7.9:443?security=tls&sni=b.example&type=tcp#n" }, kn);
+            Eq(2, fm.Count, "Запомненный сервер не задваивается");
+            Eq(true, fm[0].KnownGood && fm[0].Line == ml && !fm[1].KnownGood, "Запомненный сервер помечен, остальные нет");
+            Eq(3, fm[0].Hits, "Очки стабильности переносятся из памяти");
+
+            // Память стабильных серверов (во временном файле): удачная проверка +1 очко, провал — из памяти вон.
+            Vless.GoodMemory.FilePath = Path.Combine(Path.GetTempPath(), "angard-good-test.txt");
+            if (File.Exists(Vless.GoodMemory.FilePath)) File.Delete(Vless.GoodMemory.FilePath);
+            VpnServer g1 = fm[0], g2 = fm[1];
+            VlessTester.Apply(g1, 50, 40); VlessTester.Apply(g2, 60, 30);
+            Vless.GoodMemory.Remember(new List<VpnServer> { g1, g2 });
+            Vless.GoodMemory.Remember(new List<VpnServer> { g1 });
+            List<KeyValuePair<string, int>> ge = Vless.GoodMemory.Entries();
+            Eq(2, ge.Count, "Память: оба быстрых запомнены");
+            Eq(true, ge[0].Key == g1.Line && ge[0].Value == 2 && ge[1].Value == 1, "Память: дважды быстрый — первым, 2 очка");
+            VlessTester.Apply(g1, -1, 0);
+            Vless.GoodMemory.Remember(new List<VpnServer> { g1 });
+            ge = Vless.GoodMemory.Entries();
+            Eq(true, ge.Count == 1 && ge[0].Key == g2.Line, "Память: упавший сервер забыт");
+            VlessTester.Apply(g2, 400, 30);
+            Vless.GoodMemory.Remember(new List<VpnServer> { g2 });
+            Eq(0, Vless.GoodMemory.Entries().Count, "Память: сервер с пингом 400 мс забыт");
+            File.Delete(Vless.GoodMemory.FilePath);
+            Vless.GoodMemory.FilePath = null;
+            VpnServer sa = new VpnServer(), sb = new VpnServer();
+            VlessTester.Apply(sa, 50, 40); VlessTester.Apply(sb, 50, 40); sb.Hits = 3;
+            Eq(true, VlessTester.Score(sb) > VlessTester.Score(sa), "Стабильный сервер выше при той же скорости");
+            // Пул поровну из источников: большой список не вытесняет маленькие, повторы убираются, предел соблюдается.
+            List<string> big = new List<string>();
+            for (int i = 0; i < 1000; i++) big.Add("A" + i);
+            List<string> rr = Vless.RoundRobin(new List<List<string>> { big, new List<string> { "B1", "B2", "A0" }, new List<string> { "C1" } }, 10);
+            Eq(10, rr.Count, "Пул: предел соблюдён");
+            Eq(true, rr.Contains("B1") && rr.Contains("B2") && rr.Contains("C1"), "Пул: маленькие источники попали");
+            Eq(rr.Count, new HashSet<string>(rr).Count, "Пул: без повторов");
+            List<string> rc = Vless.RoundRobinByCountry(new List<string> { "DE|1", "DE|2", "DE|3", "NL|1", "FR|1" });
+            Eq("DE|1,NL|1,FR|1,DE|2,DE|3", string.Join(",", rc.ToArray()), "Пул: страны вперемешку");
+
+            // Замер задержки порциями: 450 «серверов» на локальном порту — все отвечают (без сети, только 127.0.0.1).
+            System.Net.Sockets.TcpListener tl = new System.Net.Sockets.TcpListener(System.Net.IPAddress.Loopback, 0);
+            tl.Start(1000);
+            int lport = ((System.Net.IPEndPoint)tl.LocalEndpoint).Port;
+            // Очередь ожидающих соединений в Windows ограничена: принимаем и сразу закрываем, как настоящий сервер.
+            System.Threading.Thread acc = new System.Threading.Thread(delegate()
+            {
+                try { while (true) tl.AcceptTcpClient().Close(); } catch (Exception) { }
+            });
+            acc.IsBackground = true;
+            acc.Start();
+            List<VpnServer> many = new List<VpnServer>();
+            for (int i = 0; i < 450; i++)
+            {
+                VpnServer m = new VpnServer();
+                m.Vless = Vless.Parse("vless://11111111-2222-3333-4444-555555555555@127.0.0.1:" + lport + "?security=none&type=tcp#l" + i);
+                m.Ip = "127.0.0.1";
+                many.Add(m);
+            }
+            ServerPicker.Measure(many, 2000);
+            tl.Stop();
+            Eq(450, many.FindAll(delegate(VpnServer m) { return m.Latency >= 0; }).Count, "Замер порциями: все 450 ответили");
+
+            VpnServer slow1 = new VpnServer();
+            VlessTester.Apply(slow1, 80, 1.0, VlessTester.FirstPassMbps);
+            Eq(false, slow1.TestedBad, "Первый этап: 1 Мбит/с ещё не повод отбросить");
+            VlessTester.Apply(slow1, 80, 1.0);
+            Eq(true, slow1.TestedBad, "Второй этап: 1 Мбит/с — медленный");
         }
         else Console.WriteLine("ПРОПУСК: sing-box не найден, проверка ядром не выполнялась");
 
