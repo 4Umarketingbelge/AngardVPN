@@ -1,0 +1,41 @@
+name: AngardVPN portable test build
+
+on:
+  push:
+    branches:
+      - codex/angardvpn-test-download-afdbcf0
+
+permissions:
+  contents: read
+
+jobs:
+  portable:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Download and verify sing-box
+        shell: powershell
+        run: |
+          $uri = 'https://github.com/SagerNet/sing-box/releases/download/v1.14.4/sing-box-1.14.4-windows-amd64.zip'
+          $download = Join-Path $env:RUNNER_TEMP 'sing-box.zip'
+          Invoke-WebRequest -UseBasicParsing -Uri $uri -OutFile $download
+          $expected = '99185d75d314a07dbba4a130c8ad986cbeb629a07927975636b341ca61f991df'
+          if ((Get-FileHash $download).Hash -ne $expected) { throw 'Unexpected sing-box checksum' }
+          Expand-Archive $download (Join-Path $env:RUNNER_TEMP 'sing-box')
+          $source = Join-Path $env:RUNNER_TEMP 'sing-box\sing-box-1.14.4-windows-amd64'
+          New-Item -ItemType Directory -Force engine, licenses | Out-Null
+          Copy-Item "$source\sing-box.exe", "$source\libcronet.dll" engine
+          Copy-Item "$source\LICENSE" 'licenses\sing-box-LICENSE.txt'
+      - name: Build and run tests on Windows
+        shell: powershell
+        run: powershell -ExecutionPolicy Bypass -File build.ps1
+      - uses: actions/upload-artifact@v4
+        with:
+          name: AngardVPN-2.6-afdbcf0-Windows-x64
+          path: |
+            AngardVPN.exe
+            engine/
+            licenses/
+            README.md
+          if-no-files-found: error
+          retention-days: 7
