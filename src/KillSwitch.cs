@@ -1,5 +1,6 @@
 using System;
 using System.Diagnostics;
+using System.IO;
 
 namespace MiniVpn
 {
@@ -18,15 +19,14 @@ namespace MiniVpn
         {
             try
             {
-                ProcessStartInfo si = new ProcessStartInfo("netsh.exe", args);
+                ProcessStartInfo si = new ProcessStartInfo(Path.Combine(Environment.SystemDirectory, "netsh.exe"), args);
                 si.UseShellExecute = false;
                 si.CreateNoWindow = true;
-                si.RedirectStandardOutput = true;
                 using (Process p = Process.Start(si))
                 {
-                    p.StandardOutput.ReadToEnd();
-                    p.WaitForExit(15000);
-                    return p.HasExited ? p.ExitCode : -1;
+                    if (p.WaitForExit(15000)) return p.ExitCode;
+                    p.Kill();
+                    return -1;
                 }
             }
             catch (Exception) { return -1; }
@@ -52,9 +52,9 @@ namespace MiniVpn
                 int profiles = fw.CurrentProfileTypes;
                 for (int p = 1; p <= 4; p <<= 1)
                     if ((profiles & p) != 0 && !(bool)fw.FirewallEnabled[p]) return false;
-                return true;
+                return profiles != 0;
             }
-            catch (Exception) { return true; }
+            catch (Exception) { return false; }
         }
 
         /// Блокирует интернет мимо туннеля. tunnelIp == null — туннеля ещё нет: разрешён только сам VPN-сервер.
@@ -85,12 +85,12 @@ namespace MiniVpn
         }
 
         /// VPN Gate работает только по IPv4, поэтому IPv6 на время сеанса закрывается целиком.
-        public static void BlockV6()
+        public static bool BlockV6()
         {
             lock (sync)
             {
-                if (Exists(NameV6)) return;
-                Netsh("advfirewall firewall add rule name=\"" + NameV6 + "\" dir=out action=block enable=yes profile=any remoteip=2000::/3");
+                if (Exists(NameV6)) return true;
+                return Netsh("advfirewall firewall add rule name=\"" + NameV6 + "\" dir=out action=block enable=yes profile=any remoteip=2000::/3") == 0;
             }
         }
 

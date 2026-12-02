@@ -58,14 +58,23 @@ namespace MiniVpn
                 si.UseShellExecute = false; si.CreateNoWindow = true; si.RedirectStandardError = true; si.RedirectStandardOutput = true;
                 using (Process p = Process.Start(si))
                 {
-                    string o = null;
-                    Thread t = new Thread(delegate() { try { o = p.StandardOutput.ReadToEnd(); } catch (Exception) { } });
-                    t.IsBackground = true; t.Start();
-                    string e = p.StandardError.ReadToEnd();
-                    if (!p.WaitForExit(15000)) { try { p.Kill(); } catch (Exception) { } return -1; }
-                    t.Join(2000);
+                    string stderr = null, stdout = null;
+                    Thread output = new Thread(delegate() { try { stdout = p.StandardOutput.ReadToEnd(); } catch (Exception) { } });
+                    Thread error = new Thread(delegate() { try { stderr = p.StandardError.ReadToEnd(); } catch (Exception) { } });
+                    output.IsBackground = true;
+                    error.IsBackground = true;
+                    output.Start();
+                    error.Start();
+                    if (!p.WaitForExit(15000))
+                    {
+                        try { p.Kill(); } catch (Exception) { }
+                        why = "проверка ядром не завершилась за 15 с";
+                        return -2;
+                    }
+                    output.Join(1000);
+                    error.Join(1000);
                     if (p.ExitCode == 0) return -1;
-                    why = (e + " " + o).Trim();
+                    why = (stderr + " " + stdout).Trim();
                     if (why.Length > 300) why = why.Substring(0, 300);
                     Match m = Regex.Match(why, @"outbound\[(\d+)\]");
                     return m.Success ? int.Parse(m.Groups[1].Value) : -2;
@@ -270,12 +279,32 @@ namespace MiniVpn
         {
             List<VpnServer> res = new List<VpnServer>();
             foreach (VpnServer s in list) if (s.Vless != null && s.TestedFresh && !s.TestedBad) res.Add(s);
-            res.Sort(delegate(VpnServer a, VpnServer b)
-            {
-                int c = (a.TestMs > MaxPingMs ? 1 : 0).CompareTo(b.TestMs > MaxPingMs ? 1 : 0);
-                return c != 0 ? c : Score(b).CompareTo(Score(a));
-            });
+            res.Sort(CompareMeasured);
             return res;
+        }
+
+        internal static int CompareMeasured(VpnServer a, VpnServer b)
+        {
+            int c = (a.TestMs > MaxPingMs).CompareTo(b.TestMs > MaxPingMs);
+            return c != 0 ? c : Score(b).CompareTo(Score(a));
+        }
+
+        // Результат годится после обновления списка, пока настройки и фактический адрес совпадают.
+        internal static void KeepMeasurements(List<VpnServer> previous, List<VpnServer> loaded)
+        {
+            Dictionary<string, VpnServer> measured = new Dictionary<string, VpnServer>();
+            foreach (VpnServer server in previous)
+                if (server.Vless != null && server.TestedFresh && !server.TestedBad)
+                    measured[Vless.Outbound(server.Vless, "s", server.Ip)] = server;
+            foreach (VpnServer server in loaded)
+            {
+                VpnServer old;
+                if (server.Vless == null || !measured.TryGetValue(Vless.Outbound(server.Vless, "s", server.Ip), out old)) continue;
+                server.Speed = old.Speed;
+                server.TestMs = old.TestMs;
+                server.TestedBad = old.TestedBad;
+                server.TestedAt = old.TestedAt;
+            }
         }
 
         /// Группа для автовыбора sing-box из годных (уже упорядоченных) серверов. sing-box выбирает внутри группы
@@ -283,9 +312,11 @@ namespace MiniVpn
         /// Поэтому берутся серверы не медленнее 40% от лучшего, но не меньше трёх (запас на случай обрыва) и не больше max.
         public static List<VpnServer> Group(List<VpnServer> good, int max)
         {
+            bool hasLowPing = good.Exists(delegate(VpnServer s) { return s.TestMs > 0 && s.TestMs <= MaxPingMs; });
+            List<VpnServer> preferred = good.FindAll(delegate(VpnServer s) { return !hasLowPing || s.TestMs <= MaxPingMs; });
             long top = 0;
-            foreach (VpnServer s in good) if (s.Speed > top) top = s.Speed;
-            List<VpnServer> res = good.FindAll(delegate(VpnServer s) { return s.Speed >= top * 0.4; });
+            foreach (VpnServer s in preferred) if (s.Speed > top) top = s.Speed;
+            List<VpnServer> res = preferred.FindAll(delegate(VpnServer s) { return s.Speed >= top * 0.4; });
             foreach (VpnServer s in good) { if (res.Count >= 3) break; if (!res.Contains(s)) res.Add(s); }
             return res.Count > max ? res.GetRange(0, max) : res;
         }
@@ -299,12 +330,14 @@ namespace MiniVpn
             try { ServicePointManager.SecurityProtocol |= (SecurityProtocolType)3072; } catch (Exception) { }
             if (ServicePointManager.DefaultConnectionLimit < 64) ServicePointManager.DefaultConnectionLimit = 64;
             list = new List<VpnServer>(list);
-            exitRejected = 0;
+            int exitRejected = 0;
+            bool quick = recheck == 0;
             int[] ports = null;
             string file = Path.Combine(Paths.DataDir, "singbox-test.json");
             // Сервер с параметром, которого ядро не знает, валит запуск целиком: такие отбрасываются по одному.
             for (int round = 0; ; round++)
             {
+                if (!keepGoing()) { note = "проверка отменена"; return 0; }
                 if (list.Count == 0) { note = "ни один сервер не принят ядром"; return 0; }
                 ports = new int[list.Count];
                 StringBuilder ob = new StringBuilder(), ib = new StringBuilder(), rules = new StringBuilder();
@@ -322,8 +355,8 @@ namespace MiniVpn
                 try { File.WriteAllText(file, cfg, new UTF8Encoding(false)); } catch (IOException) { return -1; }
                 string why;
                 int bad = SingBox.BadOutbound(exe, file, out why);
-                if (bad == -1 || round >= 40) break;
-                if (bad < 0 || bad >= list.Count) { note = "ядро не приняло настройки: " + why; return -1; }
+                if (bad == -1) break;
+                if (bad < 0 || bad >= list.Count || round >= 40) { note = "ядро не приняло настройки: " + why; return -1; }
                 Apply(list[bad], -1, 0);
                 list.RemoveAt(bad);
             }
@@ -346,7 +379,9 @@ namespace MiniVpn
             {
                 // Ждём, пока поднимется последний входящий порт.
                 Stopwatch up = Stopwatch.StartNew();
-                while (up.ElapsedMilliseconds < 8000 && !p.HasExited && !PortOpen(ports[ports.Length - 1])) Thread.Sleep(100);
+                while (keepGoing() && up.ElapsedMilliseconds < (quick ? 3000 : 8000) &&
+                    !p.HasExited && !PortOpen(ports[ports.Length - 1])) Thread.Sleep(50);
+                if (!keepGoing()) { note = "проверка отменена"; return 0; }
                 if (p.HasExited) { lock (err) note = "sing-box завершился: " + err.ToString().Trim(); return -1; }
 
                 Stopwatch total = Stopwatch.StartNew();
@@ -361,14 +396,16 @@ namespace MiniVpn
                             int i = Interlocked.Increment(ref next) - 1;
                             if (i >= list.Count || !keepGoing() || total.ElapsedMilliseconds > budgetMs) return;
                             double mbps;
-                            int ms = Measure(ports[i], i, SmallBytes, 9000, out mbps);
+                            int ms = Measure(ports[i], i, SmallBytes, quick ? 3500 : 9000, quick, keepGoing, out mbps);
+                            if (!keepGoing()) return;
                             if (ms > 0)
                             {
-                                string loc = ExitCountry(new WebProxy("127.0.0.1", ports[i]));
+                                string loc = ExitCountry(new WebProxy("127.0.0.1", ports[i]), quick ? 2000 : 5000);
                                 if (loc != null && Array.IndexOf(CensoredExits, loc) >= 0) { ms = -1; Interlocked.Increment(ref exitRejected); }
                             }
-                            Apply(list[i], ms, mbps, FirstPassMbps);
-                            if (!list[i].TestedBad) Interlocked.Increment(ref good);
+                            if (!keepGoing()) return;
+                            if (!quick || (ms > 0 && mbps >= MinMbps))
+                                Apply(list[i], ms, mbps, quick ? MinMbps : FirstPassMbps);
                             int d = Interlocked.Increment(ref done);
                             if (progress != null) progress(d, list.Count);
                         }
@@ -387,7 +424,7 @@ namespace MiniVpn
                 if (best.Count > recheck) best.RemoveRange(recheck, best.Count - recheck);
                 int pos = -1;
                 ts.Clear();
-                for (int t = 0; t < 2; t++)
+                for (int t = 0; t < Math.Min(2, best.Count); t++)
                 {
                     Thread th = new Thread(delegate()
                     {
@@ -397,7 +434,8 @@ namespace MiniVpn
                             if (k >= best.Count || !keepGoing() || total.ElapsedMilliseconds > budgetMs + 40000) return;
                             int i = best[k];
                             double mbps;
-                            int ms = Measure(ports[i], i + 1, BigBytes, 8000, out mbps);
+                            int ms = Measure(ports[i], i + 1, BigBytes, 8000, false, keepGoing, out mbps);
+                            if (!keepGoing()) return;
                             // Сервер, ответивший в первый раз, мог захлебнуться — берём лучшее из двух замеров скорости.
                             if (ms > 0) Apply(list[i], Math.Min(ms, Math.Max(1, list[i].TestMs)), Math.Max(mbps, list[i].Speed / 1e6));
                         }
@@ -407,8 +445,11 @@ namespace MiniVpn
                     ts.Add(th);
                 }
                 foreach (Thread th in ts) th.Join(60000);
-                good = 0;
-                foreach (VpnServer v in list) if (v.TestedFresh && !v.TestedBad) good++;
+                foreach (VpnServer v in list)
+                {
+                    if (!quick && v.TestedFresh && !v.TestedBad && v.Speed < MinMbps * 1e6) v.TestedBad = true;
+                    if (v.TestedFresh && !v.TestedBad) good++;
+                }
                 Vless.GoodMemory.Remember(list);
                 note = "проверено " + done + " из " + list.Count + " за " + (total.ElapsedMilliseconds / 1000) + " с, годных (от " + MinMbps + " Мбит/с) " + good +
                     (exitRejected > 0 ? ", отброшено с выходом в стране с блокировками: " + exitRejected : "") +
@@ -417,27 +458,42 @@ namespace MiniVpn
             }
             finally
             {
-                try { if (!p.HasExited) p.Kill(); } catch (Exception) { }
+                try
+                {
+                    if (!p.HasExited)
+                    {
+                        p.Kill();
+                        p.WaitForExit(2000);
+                    }
+                }
+                catch (Exception) { }
+                finally { p.Dispose(); }
             }
         }
 
         /// Пинг через сервер (мс, -1 — не работает) и скорость скачивания (Мбит/с). site — с какой площадки начать.
-        static int Measure(int port, int site, int bytes, int downloadMs, out double mbps)
+        static int Measure(int port, int site, int bytes, int downloadMs, bool quick, Func<bool> keepGoing, out double mbps)
         {
             mbps = 0;
             WebProxy px = new WebProxy("127.0.0.1", port);
             // Первый запрос открывает соединение (TCP, TLS, протокол сервера), второй и третий идут по нему — это и есть пинг.
-            int first = Request(px, "https://www.gstatic.com/generate_204", 6000, 0, true);
+            string pingUrl = "https://www.gstatic.com/generate_204";
+            int first = Request(px, pingUrl, quick ? 2500 : 6000, 0, true);
+            if (first <= 0 && keepGoing())
+            {
+                pingUrl = "https://cp.cloudflare.com/generate_204";
+                first = Request(px, pingUrl, quick ? 2000 : 3000, 0, true);
+            }
             if (first <= 0) return -1;
             int ping = first;
-            for (int k = 0; k < 2; k++)
+            for (int k = 0; k < (quick ? 0 : 2) && keepGoing(); k++)
             {
-                int r = Request(px, "https://www.gstatic.com/generate_204", 3000, 0, true);
+                int r = Request(px, pingUrl, 3000, 0, true);
                 if (r > 0 && r < ping) ping = r;
             }
             // Две попытки с разных площадок: отказ или придержка одной площадки (бывает после частых замеров)
             // не делает сервер плохим. Вторая — только если первая дала мало; берётся лучшая.
-            for (int k = 0; k < 2; k++)
+            for (int k = 0; k < (quick ? 1 : 2) && keepGoing(); k++)
             {
                 string u = SpeedUrls[(site + k) % SpeedUrls.Length];
                 Stopwatch sw = Stopwatch.StartNew();
@@ -451,15 +507,14 @@ namespace MiniVpn
         /// Страны выхода, где сайты блокируются: сервер с таким выходом не обходит блокировки (YouTube, Instagram и т. п.),
         /// даже если в названии у него флаг другой страны (так и было: «Бразилия» с выходом в России).
         public static readonly string[] CensoredExits = { "RU", "BY", "IR", "CN", "TM" };
-        static int exitRejected;
 
         /// Настоящая страна выхода через сервер (по ответу Cloudflare, «loc=XX»); null — узнать не удалось.
-        static string ExitCountry(IWebProxy px)
+        static string ExitCountry(IWebProxy px, int timeoutMs)
         {
             try
             {
                 HttpWebRequest q = (HttpWebRequest)WebRequest.Create("https://www.cloudflare.com/cdn-cgi/trace");
-                q.Proxy = px; q.Timeout = 5000; q.ReadWriteTimeout = 5000; q.KeepAlive = true;
+                q.Proxy = px; q.Timeout = timeoutMs; q.ReadWriteTimeout = timeoutMs; q.KeepAlive = true;
                 q.ConnectionGroupName = ((WebProxy)px).Address.Port.ToString() + "t";
                 q.UserAgent = "Mozilla/5.0 AngardVPN";
                 using (WebResponse r = q.GetResponse())
@@ -485,13 +540,15 @@ namespace MiniVpn
             {
                 HttpWebRequest q = (HttpWebRequest)WebRequest.Create(url);
                 q.Proxy = px; q.Timeout = timeoutMs; q.ReadWriteTimeout = timeoutMs; q.KeepAlive = keepAlive;
+                q.AllowAutoRedirect = false;
                 // Своё имя группы соединений на каждый порт: иначе .NET может пустить запрос по соединению другого сервера.
                 q.ConnectionGroupName = ((WebProxy)px).Address.Port.ToString();
                 q.UserAgent = "Mozilla/5.0 AngardVPN";
                 if (download > 0) q.AddRange(0, download - 1);
                 using (HttpWebResponse r = (HttpWebResponse)q.GetResponse())
                 {
-                    if (download == 0) return Math.Max(1, (int)sw.ElapsedMilliseconds);
+                    if (download == 0)
+                        return r.StatusCode == HttpStatusCode.NoContent ? Math.Max(1, (int)sw.ElapsedMilliseconds) : -1;
                     if ((int)r.StatusCode != 200 && (int)r.StatusCode != 206) return -1;
                     using (Stream st = r.GetResponseStream())
                     {
@@ -504,8 +561,7 @@ namespace MiniVpn
             }
             catch (WebException e)
             {
-                // Любой ответ сервера (например, 403) значит, что туннель работает; для скорости он не годится.
-                if (download == 0 && e.Response != null) return Math.Max(1, (int)sw.ElapsedMilliseconds);
+                if (e.Response != null) e.Response.Dispose();
                 return -1;
             }
             catch (Exception) { return -1; }

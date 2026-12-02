@@ -250,6 +250,7 @@ namespace MiniVpn
                 string path = Path.Combine(dir, i + ".ovpn");
                 try { File.WriteAllText(path, ConfigBuilder.BuildProbe(cfg, port), new UTF8Encoding(false)); }
                 catch (IOException) { continue; }
+                catch (FormatException) { continue; }
                 OpenVpnEngine e = new OpenVpnEngine();
                 e.WatchLog = true;
                 e.StateChanged += delegate(OpenVpnEngine x, string name, string ip)

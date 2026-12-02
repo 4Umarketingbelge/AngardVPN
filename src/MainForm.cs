@@ -7,6 +7,7 @@ using System.Net;
 using System.Runtime.InteropServices;
 using System.Text;
 using System.Threading;
+using System.Threading.Tasks;
 using System.Windows.Forms;
 
 namespace MiniVpn
@@ -37,11 +38,12 @@ namespace MiniVpn
 
         readonly Settings settings = Settings.Load();
         readonly string exe = OpenVpnEngine.FindExe();
+        bool HasEngine { get { return exe != null || singExe != null; } }
         readonly object opLock = new object();     // сериализует изменения правил брандмауэра и запуск движка
         readonly HashSet<string> failed = new HashSet<string>();   // серверы, отказавшие в этом сеансе
 
         List<VpnServer> servers = new List<VpnServer>();
-        VState state = VState.Off;
+        volatile VState state = VState.Off;
         volatile int gen;                          // номер сеанса; устаревшие потоки и события сверяются с ним
         volatile OpenVpnEngine engine;
         bool lastOk = true;          // последнее обновление списка было с сети (а не из сохранённой копии)
@@ -50,6 +52,7 @@ namespace MiniVpn
         readonly System.Windows.Forms.Timer reload = new System.Windows.Forms.Timer();
         readonly ToolTip tip = new ToolTip();
         string serverIp, tunnelIp;
+        List<string> serverIps;
         string ipMethod;
         DateTime since;
         long bytesIn, bytesOut;
@@ -194,10 +197,10 @@ namespace MiniVpn
             reload.Start();
 
             Journal.Add("AngardVPN " + Version + " запущен, способ выдачи адреса: " + ipMethod);
-            SetState(VState.Off, exe == null ? "OpenVPN не найден" : "Не подключено");
+            SetState(VState.Off, HasEngine ? "Не подключено" : "Движок VPN не найден");
             tray.Visible = true;
             AddAutoRow();
-            bool wantAuto = (autoConnect || settings.AutoConnect) && exe != null;
+            bool wantAuto = (autoConnect || settings.AutoConnect) && HasEngine;
             LoadServers(wantAuto ? (Action)delegate { if (state == VState.Off) StartConnect(false); } : null);
         }
 
@@ -406,12 +409,14 @@ namespace MiniVpn
         /// «нет ответа» для него было бы неправдой, поэтому поле остаётся пустым.
         string Lat(VpnServer s)
         {
+            if (s.Vless != null && s.TestedFresh && !s.TestedBad && s.TestMs > 0) return s.TestMs + " мс";
             return s == active && s.Latency < 0 ? "" : s.LatencyText;
         }
 
         static Color LatencyColor(VpnServer s)
         {
-            return s.Latency == -1 ? Theme.Red : s.Latency >= 0 && s.Latency < 150 ? Theme.Green : Theme.Muted;
+            int ms = s.Vless != null && s.TestedFresh && !s.TestedBad && s.TestMs > 0 ? s.TestMs : s.Latency;
+            return ms == -1 ? Theme.Red : ms >= 0 && ms < 150 ? Theme.Green : Theme.Muted;
         }
 
         /// Обновляет в уже показанном списке только отклик и доступность, не сбивая прокрутку.
@@ -703,8 +708,7 @@ namespace MiniVpn
             list.Rows.Add(auto);
         }
 
-        /// Загружает все списки заново (VPN Gate, общедоступные VLESS, подписка). after выполняется, когда всё загружено;
-        /// если загрузка уже идёт, after дожидается её конца.
+        /// Обновляет VPN Gate, общедоступные серверы и подписку независимо друг от друга.
         void LoadServers(Action after)
         {
             if (after != null) afterLoad.Add(after);
@@ -712,99 +716,72 @@ namespace MiniVpn
             loading = true;
             hero.Busy = true;
             lblSection.Text = "ЗАГРУЗКА СПИСКА…";
-            ThreadPool.QueueUserWorkItem(delegate
+            bool free = singExe != null && settings.FreeServers;
+            string subscription = singExe != null ? settings.Subscription : "";
+            Vless.Trace = delegate(string text) { Journal.Add(text); };
+            Task<Tuple<List<VpnServer>, bool>> gateTask = Task.Factory.StartNew(delegate
             {
-                bool cached;
-                System.Diagnostics.Stopwatch lw = System.Diagnostics.Stopwatch.StartNew();
-                List<VpnServer> l = ServerList.Load(out cached);
-                Journal.Add("Список VPN Gate: серверов " + l.Count + (cached ? " (из сохранённой копии)" : "") + " за " + (lw.ElapsedMilliseconds / 1000.0).ToString("0.0") + " с");
+                bool cached = false;
+                List<VpnServer> list = exe == null ? new List<VpnServer>() : ServerList.Load(out cached);
+                Journal.Add("Список VPN Gate: серверов " + list.Count + (cached ? " (из сохранённой копии)" : ""));
+                return Tuple.Create(list, !cached && list.Count > 0);
+            });
+            Task<Tuple<List<VpnServer>, bool>> freeTask = Task.Factory.StartNew(delegate
+            {
+                if (!free) return Tuple.Create(new List<VpnServer>(), false);
+                string note;
+                List<VpnServer> list = Vless.LoadFree(out note);
+                Journal.Add("Общедоступные серверы VLESS: " + note);
+                return Tuple.Create(list, Vless.LastFreeOk && list.Count > 0);
+            });
+            Task<Tuple<List<VpnServer>, bool>> subscriptionTask = Task.Factory.StartNew(delegate
+            {
+                if (subscription.Length == 0) return Tuple.Create(new List<VpnServer>(), false);
+                string error;
+                List<VpnServer> list = Vless.Load(subscription, out error);
+                Journal.Add("Подписка VLESS: серверов " + list.Count + (error == null ? "" : ", " + error));
+                if (list.Count == 0)
+                    Ui(delegate { Balloon(6000, "Подписка VLESS", "Серверы не получены: " + (error ?? "причина неизвестна"), ToolTipIcon.Warning); });
+                return Tuple.Create(list, error == null && list.Count > 0);
+            });
+            Task.Factory.ContinueWhenAll(new[] { gateTask, freeTask, subscriptionTask }, delegate(Task<Tuple<List<VpnServer>, bool>>[] tasks)
+            {
+                List<VpnServer> loaded = new List<VpnServer>();
+                bool fresh = false;
+                foreach (Task<Tuple<List<VpnServer>, bool>> task in tasks)
+                {
+                    if (task.IsFaulted) Journal.Add("Не удалось загрузить источник серверов: " + task.Exception.GetBaseException().Message);
+                    else if (!task.IsCanceled)
+                    {
+                        loaded.AddRange(task.Result.Item1);
+                        fresh |= task.Result.Item2;
+                    }
+                }
                 Ui(delegate
                 {
-                    if (l.Count == 0 && servers.Count > 0)
+                    if (loaded.Count > 0)
                     {
-                        lblSection.Text = "СПИСОК НЕ ОБНОВЛЁН (НЕТ СВЯЗИ)";
-                        FinishLoad(false);
-                        return;
+                        VlessTester.KeepMeasurements(servers, loaded);
+                        servers = loaded;
+                        lock (failed) { failed.Clear(); }
                     }
-                    servers = l;
-                    lock (failed) { failed.Clear(); }
-                    FillList(cached);
-                    Scan(null);
-                    LoadExtra(l, cached);
+                    lastTry = DateTime.Now;
+                    lastOk = fresh;
+                    if (fresh) listAt = lastTry;
+                    loading = false;
+                    hero.Busy = false;
+                    keepScroll = true;
+                    FillList(!fresh);
+                    keepScroll = false;
+                    Action[] run = afterLoad.ToArray();
+                    afterLoad.Clear();
+                    foreach (Action action in run) action();
+                    if (run.Length == 0) Scan(null);
                 });
             });
         }
 
         void LoadServers() { LoadServers(null); }
-
-        /// Загрузка закончена: запоминается время, обновляется подпись и выполняются отложенные действия (например, подключение).
-        void FinishLoad(bool ok)
-        {
-            lastTry = DateTime.Now;
-            lastOk = ok;
-            hero.Busy = false;
-            if (ok)
-            {
-                listAt = lastTry;
-                keepScroll = true;
-                FillList(listCached);
-                keepScroll = false;
-            }
-            loading = false;
-            if (!scanning) TestVlessInBackground();
-            Action[] run = afterLoad.ToArray();
-            afterLoad.Clear();
-            foreach (Action a in run) a();
-        }
-
-        /// Серверы VLESS (общедоступные и из подписки) подгружаются следом за основным списком,
-        /// чтобы основной список появился сразу.
-        void LoadExtra(List<VpnServer> baseList, bool cached)
-        {
-            bool viaTunnel = state != VState.Off;
-            Vless.Trace = delegate(string t) { Journal.Add(t); };
-            Journal.Add("Загружаю серверы VLESS");
-            // Отдельный поток, а не общий пул: загрузка долгая и не должна ждать очереди за другими задачами.
-            Thread loader = new Thread(delegate()
-            {
-                Journal.Add("Загрузка серверов VLESS: поток начал работу");
-                List<VpnServer> extra = new List<VpnServer>();
-                if (settings.FreeServers)
-                {
-                    string note;
-                    System.Diagnostics.Stopwatch fw = System.Diagnostics.Stopwatch.StartNew();
-                    extra.AddRange(Vless.LoadFree(out note));
-                    note += " за " + (fw.ElapsedMilliseconds / 1000) + " с";
-                    Journal.Add("Общедоступные серверы VLESS: " + note);
-                }
-                if (settings.Subscription != "")
-                {
-                    string err;
-                    List<VpnServer> v = Vless.Load(settings.Subscription, out err);
-                    extra.AddRange(v);
-                    Journal.Add("Подписка VLESS: серверов " + v.Count + (err != null ? ", " + err : "") + (singExe == null ? "; sing-box не найден в папке engine" : ""));
-                    if (v.Count == 0 || singExe == null)
-                        Ui(delegate { Balloon(6000, "Подписка VLESS", singExe == null ? "Не найден sing-box в папке engine." : "Серверы не получены: " + (err ?? "причина неизвестна"), ToolTipIcon.Warning); });
-                }
-                if (extra.Count > 0) ServerPicker.Measure(extra, ScanMs, viaTunnel);
-                Journal.Add("Замер задержки до серверов VLESS: " + extra.Count);
-                Ui(delegate
-                {
-                    if (servers == baseList && extra.Count > 0)
-                    {
-                        List<VpnServer> all = new List<VpnServer>(baseList);
-                        all.AddRange(extra);
-                        servers = all;
-                        keepScroll = true;
-                        FillList(cached);
-                        keepScroll = false;
-                    }
-                    FinishLoad(!cached || (settings.FreeServers && Vless.LastFreeOk));
-                });
-            });
-            loader.IsBackground = true;
-            loader.Start();
-        }
 
         const int ReloadMinutes = 15;      // как часто список обновляется сам
         const int StaleMinutes = 10;       // старше этого перед подключением он обновляется
@@ -814,7 +791,11 @@ namespace MiniVpn
         /// Бесплатные серверы быстро меняются, поэтому перед подключением устаревший список обновляется.
         void ConnectWithFreshList()
         {
-            if (!ListStale) { StartConnect(false); return; }
+            if (!HasEngine || servers.Count > 0 || !ListStale)
+            {
+                StartConnect(false);
+                return;
+            }
             int my = ++gen;
             SetState(VState.Connecting, "Обновляю список серверов…");
             lblServer.Text = "";
@@ -866,7 +847,8 @@ namespace MiniVpn
             foreach (KeyValuePair<string, List<VpnServer>> p in byCountry)
             {
                 List<VpnServer> g = ServerPicker.Order(p.Value, null, null, "");
-                VpnServer best = g[0];
+                List<VpnServer> measured = VlessTester.Good(g);
+                VpnServer best = measured.Count > 0 ? measured[0] : g[0];
                 int up = 0;
                 foreach (VpnServer s in g) if (s.Latency >= 0) up++;
                 bool here = active != null && active.CountryShort == p.Key;
@@ -880,7 +862,7 @@ namespace MiniVpn
                     r.Sub = active.Ip + (activeOn ? " · подключено" : " · подключение…");
                     r.SubColor = activeOn ? Theme.Green : Theme.Amber;
                 }
-                else if (up == 0 && best.Latency == -1) { r.Sub = "не отвечает"; r.SubColor = Theme.Red; }
+                else if (measured.Count == 0 && up == 0 && best.Latency == -1) { r.Sub = "не отвечает"; r.SubColor = Theme.Red; }
                 else r.Sub = "серверов: " + g.Count + (up > 0 && up < g.Count ? ", отвечают " + up : "");
                 r.Right1 = r.Server.SpeedText;
                 r.Right2 = Lat(r.Server);
@@ -892,6 +874,15 @@ namespace MiniVpn
             {
                 int c = (b.Pinned ? 1 : 0).CompareTo(a.Pinned ? 1 : 0);
                 if (c != 0) return c;
+                bool aTested = a.Server.Vless != null && a.Server.TestedFresh && !a.Server.TestedBad;
+                bool bTested = b.Server.Vless != null && b.Server.TestedFresh && !b.Server.TestedBad;
+                c = bTested.CompareTo(aTested);
+                if (c != 0) return c;
+                if (aTested)
+                {
+                    c = VlessTester.CompareMeasured(a.Server, b.Server);
+                    if (c != 0) return c;
+                }
                 c = LatencyKey(a.Server).CompareTo(LatencyKey(b.Server));
                 return c != 0 ? c : string.Compare(a.Title, b.Title, StringComparison.CurrentCulture);
             });
@@ -985,9 +976,10 @@ namespace MiniVpn
 
         void StartConnect(bool keepBlockedOnFailure)
         {
-            if (exe == null)
+            if (!HasEngine)
             {
-                MessageBox.Show(this, "Не найден OpenVPN. Установите OpenVPN Community с сайта openvpn.net и запустите AngardVPN снова.",
+                SetState(VState.Off, "Движок VPN не найден");
+                MessageBox.Show(this, "Распакуйте sing-box в папку engine или установите OpenVPN Community, затем перезапустите AngardVPN.",
                     "AngardVPN", MessageBoxButtons.OK, MessageBoxIcon.Warning);
                 return;
             }
@@ -1000,8 +992,10 @@ namespace MiniVpn
             bool ks = settings.KillSwitch;
             if (ks && !KillSwitch.FirewallEnabled())
             {
-                ks = false;
-                Balloon(5000, "Защита от утечек недоступна", "Брандмауэр Windows выключен, поэтому блокировка при обрыве не сработает.", ToolTipIcon.Warning);
+                SetState(VState.Off, "Брандмауэр недоступен");
+                Balloon(5000, "Защита от утечек недоступна",
+                    "Включите брандмауэр Windows или отключите блокировку при обрыве в настройках.", ToolTipIcon.Warning);
+                return;
             }
             ServerRow row = list.SelectedRow;
             VpnServer selected = row == null ? null : row.Server;
@@ -1036,6 +1030,7 @@ namespace MiniVpn
         // ---------- VLESS через sing-box ----------
 
         const int VlessGroup = 8;           // сколько самых быстрых по проверке серверов отдаётся sing-box на автовыбор
+        const int QuickCandidates = 16;
         const int TestOnConnect = 64;       // сколько непроверенных серверов проверяется перед подключением
         const int TestInBackground = 200;   // и в фоне после загрузки списка
         volatile bool testing;              // идёт фоновая проверка скорости VLESS
@@ -1122,8 +1117,7 @@ namespace MiniVpn
             lock (opLock)
             {
                 if (gen != my) return Try.Cancelled;
-                if (ks) KillSwitch.Apply(ips, null);
-                KillSwitch.BlockV6();
+                if (!PrepareFirewall(ips, ks)) return Try.Failed;
                 // При чужом VPN связь с серверами идёт напрямую через сетевую карту: иначе туннель в туннеле и скорость падает в разы.
                 string bind = Tunnels.Active().Count > 0 ? Tunnels.PhysicalInterface() : null;
                 if (bind != null) Journal.Add("VLESS: активен другой VPN, связь с серверами — напрямую через «" + bind + "»");
@@ -1131,6 +1125,7 @@ namespace MiniVpn
                 catch (IOException) { return Try.Failed; }
                 sing = sb;
                 serverIp = null;
+                serverIps = ips;
                 tunnelIp = null;
                 started = sb.Start(singExe, Paths.SingConfig);
             }
@@ -1174,13 +1169,13 @@ namespace MiniVpn
                 {
                     if (gen != my) return Try.Cancelled;
                     tunnelIp = Vless.TunAddress;
-                    if (ks && !KillSwitch.Apply(ips, Vless.TunAddress)) KillSwitch.RemoveV4();
+                    if (ks && !KillSwitch.Apply(ips, Vless.TunAddress)) why = "не удалось настроить блокировку при обрыве";
                 }
-                string net;
-                bool works = NetCheck.Works(15000, delegate { return gen == my && !sb.HasExited; }, out net);
+                string net = "";
+                bool works = why == null && NetCheck.Works(15000, delegate { return gen == my && !sb.HasExited; }, out net);
                 if (gen != my) { sb.Stop(); return Try.Cancelled; }
-                if (!works) why = sb.HasExited ? "sing-box завершился" : "туннель поднят, но интернет через него не идёт (" + net + ")";
-                else
+                if (why == null && !works) why = sb.HasExited ? "sing-box завершился" : "туннель поднят, но проверка интернета не прошла (" + net + ")";
+                if (works)
                 {
                     VpnServer cur = CurrentVless(use, clash) ?? use[0];
                     Journal.AddAttempt("Попытка " + num + ": VLESS — ПОДКЛЮЧЕНО за " + (sw.ElapsedMilliseconds / 1000.0).ToString("0.0") +
@@ -1279,15 +1274,15 @@ namespace MiniVpn
             {
                 List<VpnServer> vl = new List<VpnServer>();
                 foreach (VpnServer s in ServerPicker.Order(all, selected, null, "", trust, home))
-                    if (s.Vless != null && s.Latency != -1) vl.Add(s);
+                    if (s.Vless != null && (s.Latency != -1 || s.KnownGood || s.TestedFresh && !s.TestedBad)) vl.Add(s);
                 // Настоящая проверка скорости через каждый сервер. Без неё выбирались прокладки на Cloudflare:
                 // отклик 20 мс, а скорость 0.1–2 Мбит/с.
                 WaitBackgroundTest(my);
                 List<VpnServer> untested = vl.FindAll(delegate(VpnServer s) { return !s.TestedFresh; });
-                // Если годные уже есть по свежей проверке, подключаемся сразу, без нового замера.
+                // Свежий замер избавляет от повторной проверки перед подключением.
                 if (selected != null) untested.RemoveAll(delegate(VpnServer s) { return s.CountryShort != selected.CountryShort; });
                 int goodNow = VlessTester.Good(vl).FindAll(delegate(VpnServer s) { return selected == null || s.CountryShort == selected.CountryShort; }).Count;
-                if (untested.Count > 0 && goodNow < 3 &&!KillSwitch.IsBlocking() && gen == my)
+                if (untested.Count > 0 && goodNow == 0 && !KillSwitch.IsBlocking() && gen == my)
                 {
                     // Быстрые в прошлых проверках — в замер всегда и первыми, остальные места — разнообразию стран.
                     List<VpnServer> known = untested.FindAll(delegate(VpnServer s) { return s.KnownGood; });
@@ -1295,12 +1290,21 @@ namespace MiniVpn
                     List<VpnServer> rest = ServerPicker.Diverse(untested.FindAll(delegate(VpnServer s) { return !known.Contains(s); }), TestOnConnect - known.Count, selected == null ? 12 : int.MaxValue);
                     untested = known;
                     untested.AddRange(rest);
-                    Progress(my, "Проверяю скорость серверов", "0 из " + untested.Count);
+                    string bind = others.Count > 0 ? Tunnels.PhysicalInterface() : null;
                     string note;
-                    VlessTester.Run(singExe, untested, others.Count > 0 ? Tunnels.PhysicalInterface() : null, 40000, 6,
-                        delegate { return gen == my; },
-                        delegate(int d, int t) { Progress(my, "Проверяю скорость серверов", "Проверено " + d + " из " + t); }, out note);
-                    Journal.Add("Проверка скорости VLESS перед подключением: " + note);
+                    List<VpnServer> first = untested.GetRange(0, Math.Min(QuickCandidates, untested.Count));
+                    Progress(my, "Проверяю ближайшие и ранее быстрые серверы", "");
+                    VlessTester.Run(singExe, first, bind, 10000, 0,
+                        delegate { return gen == my; }, null, out note);
+                    Journal.Add("Быстрая проверка VLESS: " + note);
+                    if (gen == my && VlessTester.Good(vl).Count == 0)
+                    {
+                        Progress(my, "Проверяю скорость серверов", "0 из " + untested.Count);
+                        VlessTester.Run(singExe, untested, bind, 40000, 6,
+                            delegate { return gen == my; },
+                            delegate(int d, int t) { Progress(my, "Проверяю скорость серверов", "Проверено " + d + " из " + t); }, out note);
+                        Journal.Add("Расширенная проверка VLESS: " + note);
+                    }
                     Ui(delegate { if (all == servers) { keepScroll = true; FillList(listCached); keepScroll = false; } });
                 }
                 if (gen != my) return;
@@ -1325,14 +1329,23 @@ namespace MiniVpn
                 {
                     if (TryVless(my, VlessTester.Group(good, VlessGroup), ks) != Try.Failed) return;
                     if (gen != my) return;
-                    Journal.Add("VLESS не подключился, перехожу к серверам OpenVPN");
+                    Journal.Add("VLESS не подключился" + (exe == null ? "" : ", перехожу к серверам OpenVPN"));
                 }
-                else if (vl.Count > 0) Journal.Add("VLESS: нет серверов быстрее " + VlessTester.MinMbps + " Мбит/с, перехожу к серверам OpenVPN");
+                else if (vl.Count > 0 && KillSwitch.IsBlocking())
+                {
+                    // После обрыва прямой замер недоступен. Проверяем кандидатов уже с поднятым туннелем.
+                    List<VpnServer> fallback = vl.FindAll(delegate(VpnServer s)
+                    {
+                        return (!s.TestedFresh || !s.TestedBad) && !string.IsNullOrEmpty(s.Ip);
+                    });
+                    if (fallback.Count > 0 && TryVless(my, ServerPicker.Diverse(fallback, VlessGroup, 3), ks) != Try.Failed) return;
+                }
+                else if (vl.Count > 0) Journal.Add("VLESS: нет серверов быстрее " + VlessTester.MinMbps + " Мбит/с" + (exe == null ? "" : ", перехожу к серверам OpenVPN"));
             }
             HashSet<string> bad;
             lock (failed) { bad = new HashSet<string>(failed); }
             List<VpnServer> queue = ServerPicker.Order(all, selected, bad, settings.LastGood, trust, home);
-            queue.RemoveAll(delegate(VpnServer s) { return s.Vless != null; });
+            queue.RemoveAll(delegate(VpnServer s) { return exe == null || s.Vless != null; });
             int total = Math.Min(queue.Count, MaxServers);
             Journal.Add("Порядок перебора: " + (trust ? "по задержке" : "по близости к " + (home ?? "?") + " (активен другой VPN: " + string.Join(", ", others.ToArray()) + ")") +
                 ", серверов " + total + ", первые: " + Head(queue, 6));
@@ -1355,13 +1368,13 @@ namespace MiniVpn
                     lock (opLock)
                     {
                         if (gen != my) return;
-                        if (ks)
+                        List<string> ips = new List<string>();
+                        foreach (VpnServer w in wave) ips.Add(w.RemoteIp);
+                        if (!PrepareFirewall(ips, ks))
                         {
-                            List<string> ips = new List<string>();
-                            foreach (VpnServer w in wave) ips.Add(w.RemoteIp);
-                            KillSwitch.Apply(ips, null);
+                            summary = "Не удалось настроить блокировку при обрыве";
+                            break;
                         }
-                        KillSwitch.BlockV6();
                     }
                     string note;
                     winners = Race.Run(wave, exe, RaceMs, RaceGraceMs, delegate { return gen == my; }, out note);
@@ -1391,7 +1404,7 @@ namespace MiniVpn
             {
                 if (gen != my) return;
                 engine = null;
-                if (ks && keepBlockedOnFailure)
+                if (ks && keepBlockedOnFailure && KillSwitch.IsBlocking())
                 {
                     SetState(VState.Blocked, "Интернет заблокирован");
                     AutoReport("Не удалось переподключиться после обрыва, интернет заблокирован");
@@ -1408,7 +1421,7 @@ namespace MiniVpn
                         SetState(VState.Off, "Не удалось подключиться");
                         List<string> now = Tunnels.Active();
                         lblServer.Text = now.Count > 0 ? "Мешает другой VPN: " + string.Join(", ", now.ToArray())
-                            : summary != null ? "Сетевой адаптер туннеля не настраивается"
+                            : summary != null ? summary
                             : "Выберите другой сервер или обновите список";
                         AutoReport(summary ?? "Не удалось подключиться: проверено серверов — " + total);
                     });
@@ -1471,13 +1484,15 @@ namespace MiniVpn
             lock (opLock)
             {
                 if (gen != my) return Try.Cancelled;
-                if (ks) KillSwitch.Apply(ip, null);
-                KillSwitch.BlockV6();
+                List<string> ips = new List<string> { ip };
+                if (!PrepareFirewall(ips, ks)) return Try.Failed;
                 int port = OpenVpnEngine.FreePort();
                 try { File.WriteAllText(Paths.Config, ConfigBuilder.Build(cfg, port, method), new UTF8Encoding(false)); }
                 catch (IOException) { return Try.Failed; }
+                catch (FormatException) { return Try.Failed; }
                 engine = eng;
                 serverIp = ip;
+                serverIps = ips;
                 tunnelIp = null;
                 started = eng.Start(exe, Paths.Config, port);
             }
@@ -1499,22 +1514,18 @@ namespace MiniVpn
             if (why == null)
             {
                 string tip = a.TunnelIp;
-                bool warn = false;
                 lock (opLock)
                 {
                     if (gen != my) return Try.Cancelled;
                     tunnelIp = tip;
-                    if (ks && !string.IsNullOrEmpty(tip) && !KillSwitch.Apply(ip, tip))
-                    {
-                        KillSwitch.RemoveV4();   // иначе интернет останется заблокированным при живом туннеле
-                        warn = true;
-                    }
+                    if (ks && (string.IsNullOrEmpty(tip) || !KillSwitch.Apply(ip, tip)))
+                        why = "не удалось настроить блокировку при обрыве";
                 }
-                string net;
-                bool works = NetCheck.Works(NetCheckMs, delegate { return gen == my && !a.Ended; }, out net);
+                string net = "";
+                bool works = why == null && NetCheck.Works(NetCheckMs, delegate { return gen == my && !a.Ended; }, out net);
                 if (gen != my) { eng.Stop(); return Try.Cancelled; }
-                if (!works) why = a.Ended ? "туннель оборвался сразу после подключения" : "туннель поднят, но интернет через него не идёт (" + net + ")";
-                else
+                if (why == null && !works) why = a.Ended ? "туннель оборвался сразу после подключения" : "туннель поднят, но проверка интернета не прошла (" + net + ")";
+                if (works)
                 {
                     string took = (sw.ElapsedMilliseconds / 1000.0).ToString("0.0");
                     Journal.AddAttempt("Попытка " + num + ": " + srv.CountryShort + " " + ip + " — ПОДКЛЮЧЕНО за " + took +
@@ -1530,7 +1541,6 @@ namespace MiniVpn
                         SetActive(srv, true);
                         lblServer.Text = place;
                         UpdateStats();
-                        if (warn) Balloon(5000, "AngardVPN", "Не удалось включить блокировку при обрыве.", ToolTipIcon.Warning);
                         // Обрыв мог случиться, пока шла проверка интернета: тогда он был пропущен, обрабатываем сейчас.
                         if (a.Ended) OnDropped(eng);
                     });
@@ -1583,17 +1593,23 @@ namespace MiniVpn
                 Ui(delegate
                 {
                     if (gen != my) return;
-                    serverIp = null; tunnelIp = null;
+                    serverIp = null; serverIps = null; tunnelIp = null;
                     SetState(VState.Off, "Не подключено");
                     Scan(null);
                 });
             });
         }
 
+        static bool PrepareFirewall(List<string> ips, bool enabled)
+        {
+            bool ipv6Blocked = KillSwitch.BlockV6();
+            if (!enabled || (ipv6Blocked && KillSwitch.Apply(ips, null))) return true;
+            Journal.Add("Не удалось настроить блокировку при обрыве");
+            return false;
+        }
+
         void OnKillChanged()
         {
-            if (settings.KillSwitch && !KillSwitch.FirewallEnabled())
-                Balloon(5000, "Защита от утечек недоступна", "Брандмауэр Windows выключен, поэтому блокировка при обрыве не сработает.", ToolTipIcon.Warning);
             if (state == VState.Blocked && !settings.KillSwitch) { Disconnect(); return; }
             if (state != VState.On) return;
             int my = gen;
@@ -1602,9 +1618,15 @@ namespace MiniVpn
             {
                 lock (opLock)
                 {
-                    if (gen != my || string.IsNullOrEmpty(serverIp) || string.IsNullOrEmpty(tunnelIp)) return;
-                    if (on) { if (!KillSwitch.Apply(serverIp, tunnelIp)) KillSwitch.RemoveV4(); }
-                    else KillSwitch.RemoveV4();
+                    if (gen != my || serverIps == null || string.IsNullOrEmpty(tunnelIp) || on != settings.KillSwitch) return;
+                    if (!on) { KillSwitch.RemoveV4(); return; }
+                    if (KillSwitch.FirewallEnabled() && KillSwitch.BlockV6() && KillSwitch.Apply(serverIps, tunnelIp)) return;
+                    Ui(delegate
+                    {
+                        if (gen != my || !settings.KillSwitch) return;
+                        Balloon(5000, "AngardVPN", "Не удалось включить блокировку при обрыве. Отключаю VPN.", ToolTipIcon.Warning);
+                        Disconnect();
+                    });
                 }
             });
         }
