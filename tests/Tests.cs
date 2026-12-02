@@ -79,6 +79,18 @@ static class Tests
         Eq(443, list[0].RemotePort, "Server: RemotePort");
         Eq("", list[0].LatencyText, "Server: задержка не измерена");
 
+        Eq(true, ServerList.Url.StartsWith("https://", StringComparison.Ordinal), "VPN Gate: список загружается по HTTPS");
+        Eq(true, ConfigBuilder.Normalize(Cfg.Replace("remote ", "remote\t")) != null, "VPN Gate: табуляция в профиле поддерживается");
+        Eq(null, ConfigBuilder.Normalize(Cfg + "config other.ovpn\n"), "VPN Gate: вложенный профиль отклоняется");
+        Eq(null, ConfigBuilder.Normalize(Cfg + "auth-user-pass credentials.txt\n"), "VPN Gate: внешний файл логина отклоняется");
+        Eq(null, ConfigBuilder.Normalize(Cfg.Replace("</ca>", "</ca> trailing")), "VPN Gate: неполный блок сертификата отклоняется");
+        Eq(null, ConfigBuilder.Normalize(Cfg.Replace("443", "65536")), "VPN Gate: недопустимый порт отклоняется");
+        Eq(true, ConfigBuilder.Normalize(Cfg + "  # comment\n").Contains("remote 219.100.37.192 443"), "VPN Gate: штатный профиль принят");
+        bool rejected = false;
+        try { ConfigBuilder.BuildProbe(Cfg + "config other.ovpn\n", 7505); }
+        catch (FormatException) { rejected = true; }
+        Eq(true, rejected, "VPN Gate: режим проверки тоже отклоняет неподдерживаемый профиль");
+
         // Порядок перебора
         List<VpnServer> pool = new List<VpnServer>();
         string[] names = { "far", "near", "dead", "udp", "bad", "good", "kr" };
@@ -310,6 +322,24 @@ static class Tests
         string bound = Vless.Config(new List<VpnServer>(new VpnServer[] { fast }), 9090, true, 0, "Ethernet");
         Eq(true, bound.Contains("\"default_interface\":\"Ethernet\""), "Конфиг: обход чужого VPN через сетевую карту");
         Eq(false, Vless.Config(new List<VpnServer>(new VpnServer[] { fast }), 9090, true, 0).Contains("default_interface"), "Конфиг: без обхода по умолчанию");
+
+        List<VpnServer> mixedPing = new List<VpnServer>();
+        for (int i = 0; i < 4; i++)
+        {
+            VpnServer candidate = new VpnServer();
+            VlessTester.Apply(candidate, i == 3 ? 1000 : 80 + i * 10, i == 3 ? 200 : 20);
+            mixedPing.Add(candidate);
+        }
+        Eq(3, VlessTester.Group(mixedPing, 8).Count, "Группа: высокопинговый сервер не вытесняет три быстрых по отклику");
+        VpnServer beforeRefresh = new VpnServer { Vless = Vless.Parse(link1), Ip = "5.6.7.8" };
+        VpnServer afterRefresh = new VpnServer { Vless = Vless.Parse(link1), Ip = "5.6.7.8" };
+        VpnServer moved = new VpnServer { Vless = Vless.Parse(link1), Ip = "5.6.7.9" };
+        VlessTester.Apply(beforeRefresh, 45, 37);
+        VlessTester.KeepMeasurements(new List<VpnServer> { beforeRefresh }, new List<VpnServer> { afterRefresh, moved });
+        Eq(beforeRefresh.TestedAt, afterRefresh.TestedAt, "Обновление списка: время замера сохраняется");
+        Eq(45, afterRefresh.TestMs, "Обновление списка: задержка сохраняется");
+        Eq(37000000L, afterRefresh.Speed, "Обновление списка: скорость сохраняется");
+        Eq(false, moved.TestedFresh, "Обновление списка: изменившийся IP требует нового замера");
 
         // Другие протоколы: Trojan, VMess, Shadowsocks, Hysteria2.
         VlessLink tj = Vless.Parse("trojan://p%40ss@5.6.7.8:443?sni=t.example&type=ws&path=%2Ftj&host=cdn.t#TJ");

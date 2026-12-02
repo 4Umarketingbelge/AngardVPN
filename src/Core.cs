@@ -211,7 +211,7 @@ namespace MiniVpn
 
     public static class ServerList
     {
-        public const string Url = "http://www.vpngate.net/api/iphone/";
+        public const string Url = "https://www.vpngate.net/api/iphone/";
 
         /// Разбирает CSV VPN Gate. Битые строки пропускаются.
         public static List<VpnServer> Parse(string csv)
@@ -232,7 +232,9 @@ namespace MiniVpn
                 try
                 {
                     string cfg = Encoding.UTF8.GetString(Convert.FromBase64String(b64));
-                    if (cfg.IndexOf("remote ", StringComparison.Ordinal) < 0) continue;
+                    string normalized = ConfigBuilder.Normalize(cfg);
+                    if (normalized == null) continue;
+                    b64 = Convert.ToBase64String(Encoding.UTF8.GetBytes(normalized));
                 }
                 catch (FormatException) { continue; }
 
@@ -314,6 +316,8 @@ namespace MiniVpn
                 req.Timeout = 15000;
                 req.ReadWriteTimeout = 20000;
                 req.UserAgent = "AngardVPN";
+                req.AllowAutoRedirect = false;
+                ServicePointManager.SecurityProtocol |= SecurityProtocolType.Tls12;
                 // При чужом VPN список качается напрямую через сетевую карту: чужой туннель бывает медленным до нескольких КБ/с.
                 IPAddress bind = null;
                 foreach (string o in Tunnels.Active()) if (!o.StartsWith("AngardTun", StringComparison.Ordinal)) { bind = Tunnels.PhysicalIp(); break; }
@@ -355,7 +359,80 @@ namespace MiniVpn
 
     public static class ConfigBuilder
     {
-        static readonly string[] Dropped = { "resolv-retry", "verb", "persist-key", "management", "connect-retry", "data-ciphers-fallback", "ip-win32" };
+        static readonly HashSet<string> Allowed = new HashSet<string>(StringComparer.Ordinal)
+        {
+            "client", "dev", "proto", "remote", "cipher", "data-ciphers", "auth",
+            "nobind", "persist-tun", "remote-cert-tls", "auth-user-pass"
+        };
+        static readonly HashSet<string> Dropped = new HashSet<string>(StringComparer.Ordinal)
+        {
+            "resolv-retry", "verb", "persist-key", "management", "connect-retry",
+            "data-ciphers-fallback", "ip-win32", "fast-io", "route-delay"
+        };
+        static readonly System.Text.RegularExpressions.Regex Option =
+            new System.Text.RegularExpressions.Regex(@"\A[a-z0-9-]+(?: [A-Za-z0-9_.:+/-]+)*\z");
+        static readonly System.Text.RegularExpressions.Regex PemLine =
+            new System.Text.RegularExpressions.Regex(@"\A(?:[A-Za-z0-9+/=]+|-----[A-Z0-9 ]+-----)?\z");
+
+        // Профиль приходит из сети и запускается с правами администратора. Пересобираем его из
+        // известных параметров VPN Gate и встроенных сертификатов перед запуском движка.
+        internal static string Normalize(string config)
+        {
+            StringBuilder sb = new StringBuilder();
+            string end = null;
+            bool hasRemote = false;
+            using (StringReader reader = new StringReader(config))
+            {
+                string raw;
+                while ((raw = reader.ReadLine()) != null)
+                {
+                    string line = raw.Trim().TrimStart('\uFEFF').TrimStart();
+                    if (end != null)
+                    {
+                        if (line == end) end = null;
+                        else if (!PemLine.IsMatch(line)) return null;
+                        sb.Append(line).Append('\n');
+                        continue;
+                    }
+                    if (line.Length == 0 || line[0] == '#' || line[0] == ';') continue;
+                    if (line == "<ca>" || line == "<cert>" || line == "<key>")
+                    {
+                        end = "</" + line.Substring(1);
+                        sb.Append(line).Append('\n');
+                        continue;
+                    }
+                    string[] parts = line.Split(new char[] { ' ', '\t' }, StringSplitOptions.RemoveEmptyEntries);
+                    string name = parts[0];
+                    if (Dropped.Contains(name)) continue;
+                    line = string.Join(" ", parts);
+                    if (!Allowed.Contains(name) || !Option.IsMatch(line)) return null;
+                    switch (name)
+                    {
+                        case "remote":
+                            int port;
+                            if (parts.Length < 3 || parts.Length > 4 || Uri.CheckHostName(parts[1]) == UriHostNameType.Unknown ||
+                                !int.TryParse(parts[2], NumberStyles.None, CultureInfo.InvariantCulture, out port) || port < 1 || port > 65535)
+                                return null;
+                            hasRemote = true;
+                            break;
+                        case "dev":
+                            if (parts.Length != 2 || !System.Text.RegularExpressions.Regex.IsMatch(parts[1], @"\A(?:tun|tap)[0-9]*\z")) return null;
+                            break;
+                        case "client":
+                        case "nobind":
+                        case "persist-tun":
+                        case "auth-user-pass":
+                            if (parts.Length != 1) return null;
+                            break;
+                        default:
+                            if (parts.Length != 2) return null;
+                            break;
+                    }
+                    sb.Append(line).Append('\n');
+                }
+            }
+            return end == null && hasRemote ? sb.ToString() : null;
+        }
 
         /// Способы выдачи адреса адаптеру туннеля, в порядке перебора.
         public static readonly string[] IpMethods = { "netsh", "ipapi", "dynamic" };
@@ -415,21 +492,18 @@ namespace MiniVpn
 
         static string Build(string baseConfig, int managementPort, string ipMethod, bool probe)
         {
+            string normalized = Normalize(baseConfig);
+            if (normalized == null) throw new FormatException("Неподдерживаемый профиль VPN Gate");
             StringBuilder sb = new StringBuilder();
             string cipher = null;
             bool needAuth = false;
-            foreach (string raw in baseConfig.Replace("\r", "").Split('\n'))
+            foreach (string line in normalized.Split('\n'))
             {
-                string l = raw.Trim();
-                if (l.StartsWith("cipher ", StringComparison.Ordinal)) cipher = l.Substring(7).Trim();
-                bool drop = false;
-                foreach (string d in Dropped)
-                    if (l == d || l.StartsWith(d + " ", StringComparison.Ordinal)) { drop = true; break; }
-                if (probe && l.StartsWith("dev ", StringComparison.Ordinal)) drop = true;
-                // Сервер с общим публичным логином: OpenVPN спросил бы его в консоли, поэтому подставляется файл.
-                if (l == "auth-user-pass") { drop = true; needAuth = true; }
-                if (l == "fast-io" || l.StartsWith("route-delay", StringComparison.Ordinal)) drop = true;
-                if (!drop) sb.Append(raw).Append('\n');
+                if (line.Length == 0) continue;
+                if (line.StartsWith("cipher ", StringComparison.Ordinal)) cipher = line.Substring(7);
+                if (probe && line.StartsWith("dev ", StringComparison.Ordinal)) continue;
+                if (line == "auth-user-pass") { needAuth = true; continue; }
+                sb.Append(line).Append('\n');
             }
             sb.Append("\n# --- AngardVPN ---\n");
             sb.Append("management 127.0.0.1 ").Append(managementPort.ToString(CultureInfo.InvariantCulture)).Append('\n');
@@ -704,14 +778,10 @@ namespace MiniVpn
     public static class NetCheck
     {
         static readonly string[] Urls = {
-            "http://www.msftconnecttest.com/connecttest.txt",
-            "http://www.gstatic.com/generate_204",
-            "http://1.1.1.1/"          // без DNS: отличает «не работает DNS» от «не идёт трафик»
+            "https://www.gstatic.com/generate_204",
+            "https://cp.cloudflare.com/generate_204"
         };
 
-        /// Сразу после поднятия туннеля адаптеру нужно несколько секунд, поэтому проверка повторяется,
-        /// пока не пройдёт или не истечёт budgetMs. Любой HTTP-ответ считается успехом.
-        /// detail — что сработало либо последняя ошибка.
         /// Из того, что ввёл пользователь ("https://Author.Today/work/1"), оставляет имя сайта ("author.today").
         public static string CleanHost(string input)
         {
@@ -737,34 +807,40 @@ namespace MiniVpn
             System.Diagnostics.Stopwatch sw = System.Diagnostics.Stopwatch.StartNew();
             detail = "";
             int round = 0;
-            while (keepGoing())
+            while (keepGoing() && sw.ElapsedMilliseconds < budgetMs)
             {
                 round++;
                 // Windows запоминает неудачные DNS-запросы; без сброса проверка видела бы старую ошибку.
                 try { DnsFlushResolverCache(); } catch (Exception) { }
                 foreach (string url in Urls)
                 {
+                    long remaining = budgetMs - sw.ElapsedMilliseconds;
+                    if (remaining <= 0 || !keepGoing()) break;
                     try
                     {
                         HttpWebRequest r = (HttpWebRequest)WebRequest.Create(url);
-                        r.Timeout = 4000;
+                        r.Timeout = (int)Math.Min(4000, remaining);
                         r.Proxy = null;
                         r.KeepAlive = false;
                         r.AllowAutoRedirect = false;
-                        using (r.GetResponse()) { }
-                        detail = Ok(url, round, sw);
-                        return true;
+                        using (HttpWebResponse response = (HttpWebResponse)r.GetResponse())
+                        {
+                            if (response.StatusCode == HttpStatusCode.NoContent && keepGoing())
+                            {
+                                detail = Ok(url, round, sw);
+                                return true;
+                            }
+                            detail = new Uri(url).Host + ": HTTP " + (int)response.StatusCode;
+                        }
                     }
                     catch (WebException e)
                     {
-                        if (e.Response != null) { detail = Ok(url, round, sw); return true; }
-                        detail = new Uri(url).Host + ": " + e.Status;
+                        using (HttpWebResponse response = e.Response as HttpWebResponse)
+                            detail = new Uri(url).Host + ": " + (response == null ? e.Status.ToString() : "HTTP " + (int)response.StatusCode);
                     }
-                    catch (Exception e) { detail = new Uri(url).Host + ": " + e.GetType().Name; }
-                    if (!keepGoing()) return false;
                 }
-                if (sw.ElapsedMilliseconds >= budgetMs) break;
-                System.Threading.Thread.Sleep(600);
+                long pause = Math.Min(600, budgetMs - sw.ElapsedMilliseconds);
+                if (pause > 0 && keepGoing()) System.Threading.Thread.Sleep((int)pause);
             }
             detail += ", попыток " + round + " за " + (sw.ElapsedMilliseconds / 1000.0).ToString("0.0", CultureInfo.InvariantCulture) + " с";
             return false;

@@ -729,7 +729,7 @@ namespace MiniVpn
         public static List<VpnServer> LoadFree(out string note)
         {
             // Другой VPN (не наш туннель) часто режет GitHub: тогда сразу качаем напрямую через сетевую карту.
-            bindIp = null;
+            IPAddress bindIp = null;
             foreach (string o in Tunnels.Active()) if (!o.StartsWith("AngardTun", StringComparison.Ordinal)) { bindIp = Tunnels.PhysicalIp(); break; }
             System.Diagnostics.Stopwatch lw = System.Diagnostics.Stopwatch.StartNew();
             List<string> countries = new List<string>();
@@ -737,12 +737,12 @@ namespace MiniVpn
 #pragma warning disable 0162
             if (UseAu1rxx)
             {
-                try { countries = ParseFreeCountries(Fetch(FreeIndex, 6000)); }
+                try { countries = ParseFreeCountries(Fetch(FreeIndex, 6000, bindIp)); }
                 catch (Exception) { countries = new List<string>(); }
                 if (countries.Count == 0) countries = new List<string>(FreeFallback);
                 if (Trace != null) Trace("Списки VLESS: перечень стран за " + lw.ElapsedMilliseconds / 1000 + " с");
 
-                Func<string, bool> reach = delegate(string b) { try { Fetch(b + "NL.txt", 6000); return true; } catch (Exception) { return false; } };
+                Func<string, bool> reach = delegate(string b) { try { Fetch(b + "NL.txt", 6000, bindIp); return true; } catch (Exception) { return false; } };
                 baseUrl = ChooseBase(FreeBases, reach);
                 if (baseUrl == null && bindIp != null) { bindIp = null; baseUrl = ChooseBase(FreeBases, reach); }
                 if (baseUrl == null)
@@ -777,7 +777,7 @@ namespace MiniVpn
                             {
                                 try
                                 {
-                                    string body = Fetch(baseUrl + countries[i] + ".txt", 15000);
+                                    string body = Fetch(baseUrl + countries[i] + ".txt", 15000, bindIp);
                                     lock (bodies) bodies[countries[i]] = body;
                                     break;
                                 }
@@ -809,7 +809,7 @@ namespace MiniVpn
                         foreach (string u in Mirrors(FlatSources[i]))
                         {
                             if (DateTime.Now > deadline) break;
-                            try { string body = Fetch(u, 20000); lock (flat) flat[i] = body; break; }
+                            try { string body = Fetch(u, 20000, bindIp); lock (flat) flat[i] = body; break; }
                             catch (Exception) { }
                         }
                     }
@@ -880,15 +880,13 @@ namespace MiniVpn
             DateTime resolveBy = DateTime.Now.AddSeconds(30);
             foreach (System.Threading.Thread th in threads) th.Join(Math.Max(0, (int)(resolveBy - DateTime.Now).TotalMilliseconds));
             if (Trace != null) Trace("Списки VLESS: адреса серверов за " + lw.ElapsedMilliseconds / 1000 + " с");
-            GeoFill(res);
-            IPAddress usedBind = bindIp;
-            bindIp = null;
-            note = (usedBind != null ? "мимо чужого VPN через " + usedBind + ", " : "") + "стран " + countries.Count + ", Au1rxx " + fromAu + perSource + ", запомненных быстрых " + mem.Count + "; всего серверов " + res.Count + (fromCache ? " (сохранённая копия: источник недоступен)" : " (с " + (baseUrl ?? "").Substring(0, Math.Min(28, (baseUrl ?? "").Length)) + ")");
+            GeoFill(res, bindIp);
+            note = (bindIp != null ? "мимо чужого VPN через " + bindIp + ", " : "") + "стран " + countries.Count + ", Au1rxx " + fromAu + perSource + ", запомненных быстрых " + mem.Count + "; всего серверов " + res.Count + (fromCache ? " (сохранённая копия: источник недоступен)" : " (с " + (baseUrl ?? "").Substring(0, Math.Min(28, (baseUrl ?? "").Length)) + ")");
             return res;
         }
 
         /// Страна серверов без флага в названии ("??") — по IP-адресу через ip-api.com (пакетами по 100, результат хранится в geo.txt).
-        static void GeoFill(List<VpnServer> list)
+        static void GeoFill(List<VpnServer> list, IPAddress bind)
         {
             string file = Path.Combine(Paths.DataDir, "geo.txt");
             Dictionary<string, string> geo = new Dictionary<string, string>();
@@ -908,7 +906,6 @@ namespace MiniVpn
                     body.Append("]");
                     HttpWebRequest r = (HttpWebRequest)WebRequest.Create("http://ip-api.com/batch?fields=countryCode,query");
                     r.Method = "POST"; r.ContentType = "application/json"; r.Timeout = 10000; r.ReadWriteTimeout = 10000;
-                    IPAddress bind = bindIp;
                     if (bind != null) r.ServicePoint.BindIPEndPointDelegate = Http.Bind(bind);
                     byte[] data = Encoding.UTF8.GetBytes(body.ToString());
                     using (Stream st = r.GetRequestStream()) st.Write(data, 0, data.Length);
@@ -976,14 +973,10 @@ namespace MiniVpn
             return Fetch(url, 20000);
         }
 
-        /// Адрес сетевой карты, с которого качать список мимо чужого VPN (тот, например, режет GitHub); null — как обычно.
-        static volatile IPAddress bindIp;
-
-        static string Fetch(string url, int timeoutMs)
+        static string Fetch(string url, int timeoutMs, IPAddress bind = null)
         {
             try { ServicePointManager.SecurityProtocol |= (SecurityProtocolType)3072; } catch (Exception) { }   // TLS 1.2
             HttpWebRequest r = (HttpWebRequest)WebRequest.Create(url);
-            IPAddress bind = bindIp;
             if (bind != null) r.ServicePoint.BindIPEndPointDelegate = Http.Bind(bind);
             else r.ServicePoint.BindIPEndPointDelegate = null;
             r.Timeout = timeoutMs;
